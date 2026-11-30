@@ -1,0 +1,103 @@
+{
+  "api": {
+    "provider": "local",
+    "base_url": "",
+    "model": "",
+    "api_key": "",
+    "api_key_env": "",
+    "presets": {
+      "megallm": {
+        "base_url": "https://ai.megallm.io/v1",
+        "model": "gpt-4o-mini",
+        "api_key_env": "MEGALLM_API_KEY"
+      },
+      "openrouter": {
+        "base_url": "https://openrouter.ai/api/v1",
+        "model": "inclusionai/ling-3.2-flash:free",
+        "api_key_env": "OPENROUTER_API_KEY"
+      },
+      "gemini": {
+        "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+        "model": "gemini-2.5-flash",
+        "api_key_env": "GEMINI_API_KEY"
+      },
+      "ollama": {
+        "base_url": "https://ollama.com/v1",
+        "model": "glm-5.3:cloud",
+        "api_key_env": "OLLAMA_API_KEY"
+      },
+      "ollama_local": {
+        "base_url": "http://127.0.0.1:11434/v1",
+        "model": "qwen2.5:7b",
+        "api_key_env": ""
+      },
+      "openai": {
+        "base_url": "https://api.openai.com/v1",
+        "model": "gpt-4o-mini",
+        "api_key_env": "OPENAI_API_KEY"
+      }
+    }
+  },
+  "server": {
+    "exe_path": "exe\\llama-windows-x64-cuda12.4\\llama-server.exe",
+    "model_path": "E:\\ScreenHelper\\model\\gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf",
+    "draft_model_path": "E:\\ScreenHelper\\model\\mtp-gemma-4-E4B-it-Q8_0.gguf",
+    "spec_type": "draft-mtp",
+    "spec_draft_n_max": 4,
+    "host": "127.0.0.1",
+    "port": 8080,
+    "gpu_layers": "auto",
+    "ctx_size": 4096,
+    "threads": 4,
+    "parallel_slots": "auto",
+    "kv_cache_type": "q8_0",
+    "cache_reuse": 256,
+    "reasoning": "off"
+  },
+  "translation": {
+    "target_language": "vi",
+    "supported_languages": [
+      "vi",
+      "en"
+    ],
+    "max_batch_size": 12,
+    "cache_size": 2000
+  },
+  "ocr": {
+    "min_box_confidence": 0.45,
+    "min_text_len": 2
+  },
+  "overlay": {
+    "display_mode": "overlay",
+    "font_size": 13,
+    "font_family": "Segoe UI",
+    "bg_color": [
+      18,
+      22,
+      30,
+      225
+    ],
+    "text_color": [
+      255,
+      255,
+      255,
+      255
+    ],
+    "border_color": [
+      70,
+      130,
+      240,
+      180
+    ],
+    "border_radius": 6,
+    "padding": 5
+  },
+  "hotkeys": {
+    "snip": "alt+q",
+    "live_snip": "alt+w",
+    "snip_alt": "ctrl+alt+s",
+    "switch_mode": "ctrl+alt+m",
+    "switch_language": "ctrl+alt+l",
+    "clear_overlay": "ctrl+alt+c"
+  }
+}
