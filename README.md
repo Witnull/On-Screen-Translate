@@ -4,7 +4,6 @@
 ![Python: 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white)
 ![UI: PyQt6](https://img.shields.io/badge/UI-PyQt6-41CD52?style=flat-square&logo=qt&logoColor=white)
 ![OCR: RapidOCR](https://img.shields.io/badge/OCR-RapidOCR-5965E0?style=flat-square)
-![Inference: llama.cpp](https://img.shields.io/badge/inference-llama.cpp-232323?style=flat-square)
 
 Translate screen text into **Vietnamese or English** with OCR and local or API-based language models. Built for manga, PDFs, games, and text you can’t select.
 
