@@ -32,6 +32,10 @@ Requires **Windows 10+** (Python 3.10+ will be auto-installed if missing).
 
 > **Using Local GPU?** Place `llama-server.exe` in `exe\llama-windows-x64-cuda12.4\` and your `.gguf` model in `model\` — `setup.bat` will detect it automatically.
 
+## Tested Spec
+
+With 6GB vram (gemma4-mtp) nmax 4: in 0.5-3s depend - for manga ~1s
+
 ## Controls
 
 | Control | Action |
