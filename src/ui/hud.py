@@ -26,6 +26,7 @@ class MiniHud(QWidget):
     clear_clicked = pyqtSignal()
     quit_clicked = pyqtSignal()
     moved = pyqtSignal()
+    move_finished = pyqtSignal(int, int)
 
     def __init__(
         self,
@@ -33,6 +34,7 @@ class MiniHud(QWidget):
         initial_lang: str = "vi",
         initial_backend: str = "local",
         backends: Sequence[str] = ("local", "megallm", "openrouter", "gemini", "ollama", "openai"),
+        initial_pos: tuple[int, int] | None = None,
     ):
         super().__init__()
         self._drag_pos: QPoint | None = None
@@ -196,6 +198,15 @@ class MiniHud(QWidget):
         self.set_mode(initial_mode)
         self.set_status("Loading", "#F2CC60")
         self.setFixedSize(self.sizeHint())
+        self._place_initial(initial_pos)
+
+    def _place_initial(self, initial_pos: tuple[int, int] | None):
+        if initial_pos is not None and len(initial_pos) == 2:
+            vgeom = QApplication.primaryScreen().virtualGeometry()
+            x = max(vgeom.left() + 6, min(int(initial_pos[0]), vgeom.right() - self.width() - 6))
+            y = max(vgeom.top() + 6, min(int(initial_pos[1]), vgeom.bottom() - self.height() - 6))
+            self.move(x, y)
+            return
         self._place_default()
 
     def _place_default(self):
@@ -263,8 +274,9 @@ class MiniHud(QWidget):
             act.triggered.connect(lambda _=False, name=b: self.backend_selected.emit(name))
         menu.exec(self.backend_btn.mapToGlobal(QPoint(0, self.backend_btn.height() + 4)))
 
-    def set_status(self, text: str, color: str = "#7EE787"):
+    def set_status(self, text: str, color: str = "#7EE787", tooltip: str = ""):
         self.status_label.setText(text)
+        self.status_label.setToolTip(tooltip or text)
         self.status_label.setStyleSheet(
             f"color: {color}; font-family: 'Segoe UI'; font-size: 10px; font-weight: bold; min-width: 44px;"
         )
@@ -279,4 +291,8 @@ class MiniHud(QWidget):
             self.moved.emit()
 
     def mouseReleaseEvent(self, event):
+        was_dragging = self._drag_pos is not None
         self._drag_pos = None
+        if was_dragging:
+            pos = self.pos()
+            self.move_finished.emit(pos.x(), pos.y())

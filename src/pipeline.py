@@ -1,3 +1,4 @@
+from collections import OrderedDict
 from difflib import SequenceMatcher
 import re
 import threading
@@ -7,31 +8,37 @@ import cv2
 import numpy as np
 from PyQt6.QtCore import QObject, QRect, pyqtSignal
 
+from logger import get_logger
 from models import Bubble, DisplayMode, SnipResult
 from ocr_engine import OCREngine
 from translator import LLMTranslator
+
+log = get_logger("pipeline")
 
 _NORM_RE = re.compile(r"[\s\W_]+", re.UNICODE)
 
 
 class SnipPipeline(QObject):
     """
-    Unified Snip-to-Translate workflow controller.
+    Unified Snip-to-Translate & Live-Watch workflow controller.
     Takes a DPI-exact captured BGR image + its global logical QRect,
     runs 2D manga bubble OCR, maps coordinates back to exact logical screen pixels,
-    and executes parallel (or live-streaming) translation with cancellation support.
+    and executes parallel (or live-streaming / batched API) translation with
+    cancellation, cooldown backoff, stability debouncing, and fuzzy cache support.
     """
 
-    result_updated = pyqtSignal(object)     # SnipResult
-    direct_updated = pyqtSignal(str, bool)  # (translated_text, is_done)
-    live_cleared = pyqtSignal()             # clear capsules when watched zone becomes empty
-    status_changed = pyqtSignal(str, str)   # (text, hex_color)
+    result_updated = pyqtSignal(object)          # SnipResult
+    direct_updated = pyqtSignal(str, bool)       # (translated_text, is_done)
+    live_cleared = pyqtSignal()                  # clear capsules when watched zone becomes empty
+    live_state_changed = pyqtSignal(str)         # "watching" | "translating" | "error"
+    status_changed = pyqtSignal(str, str, str)   # (short_text, hex_color, tooltip_detail)
 
     def __init__(
         self,
         ocr: OCREngine,
         translator: LLMTranslator,
         server_ready: threading.Event,
+        live_config: Optional[dict] = None,
     ):
         super().__init__()
         self.ocr = ocr
@@ -40,14 +47,25 @@ class SnipPipeline(QObject):
         self._lock = threading.Lock()
         self._active_req_id = 0
 
+        lcfg = live_config or {}
+        self._api_min_interval_s = float(lcfg.get("api_min_interval_s", 1.2))
+        self._api_settle_ticks = max(1, int(lcfg.get("api_settle_ticks", 2)))
+        self._api_timeout_s = float(lcfg.get("api_timeout_s", 25.0))
+        self._similarity_threshold = float(lcfg.get("similarity_threshold", 0.88))
+        self._fuzzy_cache_threshold = float(lcfg.get("fuzzy_cache_threshold", 0.92))
+
         # Live overlay watcher state (manga + subtitles)
         self._live_busy = threading.Event()
         self._live_active = False
         self._live_last_processed_thumb: Optional[np.ndarray] = None
         self._live_prev_tick_thumb: Optional[np.ndarray] = None
+        self._live_stable_ticks: int = 0
+        self._live_dirty: bool = False
+        self._live_last_api_ts: float = 0.0
         self._live_last_norm_all: str = ""
         self._live_last_boxes: List[Tuple[int, int]] = []
-        self._live_bubble_cache: Dict[str, str] = {}
+        self._live_bubble_cache: OrderedDict[Tuple[str, str], str] = OrderedDict()
+        self._live_cache_lock = threading.Lock()
         self._live_empty_streak: int = 0
 
     def cancel_active(self) -> int:
@@ -58,6 +76,54 @@ class SnipPipeline(QObject):
     def _is_stale(self, req_id: int) -> bool:
         return req_id != self._active_req_id
 
+    def _emit_status(self, text: str, color: str, detail: str = ""):
+        self.status_changed.emit(text, color, detail)
+
+    def _lookup_live_cache(self, target_lang: str, norm_text: str) -> Optional[str]:
+        if not norm_text:
+            return None
+        key = (target_lang, norm_text)
+        with self._live_cache_lock:
+            exact = self._live_bubble_cache.get(key)
+            if exact is not None:
+                self._live_bubble_cache.move_to_end(key)
+                return exact
+
+            # Fuzzy cache hit for minor 1-2 char OCR jitter on longer text
+            n_len = len(norm_text)
+            if n_len < 6:
+                return None
+            max_len_diff = max(2, int(n_len * 0.12))
+            best_val: Optional[str] = None
+            best_ratio = self._fuzzy_cache_threshold
+            # Check most recent 200 entries for sub-millisecond performance
+            checked = 0
+            for (lang, cached_norm), val in reversed(self._live_bubble_cache.items()):
+                if lang != target_lang:
+                    continue
+                if abs(len(cached_norm) - n_len) > max_len_diff:
+                    continue
+                ratio = SequenceMatcher(None, norm_text, cached_norm).ratio()
+                if ratio >= best_ratio:
+                    best_ratio = ratio
+                    best_val = val
+                    if ratio >= 0.97:
+                        break
+                checked += 1
+                if checked >= 200:
+                    break
+            return best_val
+
+    def _store_live_cache(self, target_lang: str, norm_text: str, translated: str):
+        if not norm_text or not translated:
+            return
+        key = (target_lang, norm_text)
+        with self._live_cache_lock:
+            self._live_bubble_cache[key] = translated
+            self._live_bubble_cache.move_to_end(key)
+            if len(self._live_bubble_cache) > 1000:
+                self._live_bubble_cache.popitem(last=False)
+
     def process_snip(
         self,
         image_bgr: np.ndarray,
@@ -67,11 +133,12 @@ class SnipPipeline(QObject):
     ):
         """Starts background OCR + parallel translation for a captured snip."""
         req_id = self.cancel_active()
-        self.status_changed.emit("OCR...", "#F2CC60")
+        self._emit_status("OCR...", "#F2CC60", "Running OCR on selected region")
         threading.Thread(
             target=self._worker,
             args=(req_id, image_bgr, QRect(snip_rect), mode, target_lang),
             daemon=True,
+            name="snip-worker",
         ).start()
 
     def start_live_session(self):
@@ -80,11 +147,15 @@ class SnipPipeline(QObject):
         self._live_active = True
         self._live_last_processed_thumb = None
         self._live_prev_tick_thumb = None
+        self._live_stable_ticks = 0
+        self._live_dirty = True
+        self._live_last_api_ts = 0.0
         self._live_last_norm_all = ""
         self._live_last_boxes = []
         self._live_empty_streak = 0
         self._live_busy.clear()
-        self.status_changed.emit("Live", "#7EE787")
+        self.live_state_changed.emit("watching")
+        self._emit_status("Live", "#7EE787", "Watching region for text changes")
 
     def stop_live_session(self):
         """Stops any in-flight live overlay translation cleanly."""
@@ -92,6 +163,8 @@ class SnipPipeline(QObject):
         self.cancel_active()
         self._live_last_processed_thumb = None
         self._live_prev_tick_thumb = None
+        self._live_stable_ticks = 0
+        self._live_dirty = False
         self._live_last_norm_all = ""
         self._live_last_boxes = []
         self._live_empty_streak = 0
@@ -99,12 +172,14 @@ class SnipPipeline(QObject):
 
     def submit_live_frame(self, image_bgr: np.ndarray, watch_rect: QRect, target_lang: str):
         """
-        3-layer change detection so Live mode NEVER wastes GPU/LLM regenerating:
+        Provider-aware multi-layer change detection for Live mode:
           1. Area-based pixel diff ignores mouse cursor & minor video compression noise.
-          2. Motion-settle check waits until active manga scrolling stops before running OCR.
-          3. Fuzzy text similarity (>=88%) + position tolerance (25px) ignores OCR jitter.
+          2. Motion-settle check waits until active scrolling/typewriter text stabilizes
+             (extra settle ticks for remote APIs to conserve quota).
+          3. Rate-limit & cooldown awareness for remote APIs (shows countdown instead of hammering).
+          4. Fuzzy text similarity + position tolerance + fuzzy bubble cache avoids redundant calls.
         """
-        if not self._live_active or self._live_busy.is_set():
+        if not self._live_active:
             return
         if image_bgr is None or image_bgr.size == 0:
             return
@@ -115,31 +190,71 @@ class SnipPipeline(QObject):
             interpolation=cv2.INTER_AREA,
         )
 
-        # Check if screen is actively scrolling right now (large jump vs previous 250ms tick)
+        # If a worker is already running, track whether pixels changed so we re-check promptly
+        if self._live_busy.is_set():
+            if self._live_last_processed_thumb is not None:
+                diff = cv2.absdiff(small, self._live_last_processed_thumb)
+                if float(np.mean(diff > 18)) >= 0.008 or float(diff.mean()) >= 1.5:
+                    self._live_dirty = True
+            self._live_prev_tick_thumb = small
+            return
+
+        is_remote = self.translator.is_remote_api
+
+        # Check motion vs previous tick
         if self._live_prev_tick_thumb is not None:
             motion = cv2.absdiff(small, self._live_prev_tick_thumb)
-            if float(np.mean(motion > 22)) > 0.18:
-                # User is mid-scroll: record frame and wait 1 tick for page to settle
+            motion_ratio = float(np.mean(motion > 20))
+            if motion_ratio > (0.04 if is_remote else 0.18):
+                # Screen is actively scrolling or subtitles are fading/typing in -> reset settle counter
                 self._live_prev_tick_thumb = small
+                self._live_stable_ticks = 0
+                self._live_dirty = True
                 return
+            self._live_stable_ticks += 1
+        else:
+            self._live_stable_ticks = self._api_settle_ticks  # First frame runs immediately
         self._live_prev_tick_thumb = small
 
         # Layer 1: Compare against the last frame we actually processed
-        if self._live_last_processed_thumb is not None:
+        if not self._live_dirty and self._live_last_processed_thumb is not None:
             diff = cv2.absdiff(small, self._live_last_processed_thumb)
             changed_ratio = float(np.mean(diff > 18))
             mean_diff = float(diff.mean())
-            # Ignore mouse cursor (<0.8% area) & tiny compression noise
             if changed_ratio < 0.008 and mean_diff < 1.5:
                 return
 
+        # Remote API stability debounce: wait for frame to settle before spending API quota
+        if is_remote and self._live_last_processed_thumb is not None:
+            if self._live_stable_ticks < self._api_settle_ticks:
+                return
+
+        # Remote API rate-limit / cooldown guard
+        if is_remote:
+            cooldown = self.translator.get_cooldown_remaining()
+            if cooldown > 0.0:
+                detail = (
+                    self.translator.last_error.detail
+                    if self.translator.last_error
+                    else f"Rate limited — retrying in {cooldown:.1f}s"
+                )
+                self.live_state_changed.emit("error")
+                self._emit_status(f"429 {int(cooldown) + 1}s", "#F2CC60", detail)
+                return
+
+            since_last = time.monotonic() - self._live_last_api_ts
+            if self._live_last_api_ts > 0 and since_last < self._api_min_interval_s:
+                return
+
         self._live_last_processed_thumb = small
+        self._live_dirty = False
         self._live_busy.set()
         req_id = self._active_req_id
         threading.Thread(
             target=self._live_worker,
             args=(req_id, image_bgr, QRect(watch_rect), target_lang),
             daemon=True,
+            name="live-worker",
         ).start()
 
     def _live_worker(
@@ -160,6 +275,8 @@ class SnipPipeline(QObject):
                     self._live_last_norm_all = ""
                     self._live_last_boxes = []
                     self.live_cleared.emit()
+                    self.live_state_changed.emit("watching")
+                    self._emit_status("Live", "#7EE787", "Watching region (no text)")
                 return
 
             self._live_empty_streak = 0
@@ -200,17 +317,13 @@ class SnipPipeline(QObject):
                         for c1, c2 in zip(centers, self._live_last_boxes)
                     )
                 )
-                if sim >= 0.88 and same_pos:
+                if sim >= self._similarity_threshold and same_pos:
                     return
 
-            self._live_last_norm_all = norm_all
-            self._live_last_boxes = centers
-
-            # Check per-bubble normalized cache first so unchanged bubbles never hit LLM
+            # Check per-bubble exact + fuzzy cache so unchanged bubbles never hit LLM/API
             uncached_indices: List[int] = []
             for idx, b in enumerate(bubbles):
-                key = f"{target_lang}:{norm_parts[idx]}"
-                cached_tr = self._live_bubble_cache.get(key)
+                cached_tr = self._lookup_live_cache(target_lang, norm_parts[idx])
                 if cached_tr:
                     b.translated = cached_tr
                     b.done = True
@@ -224,8 +337,11 @@ class SnipPipeline(QObject):
                 bubbles=bubbles,
             )
 
-            # All bubbles already cached (e.g. slight scroll) -> instant 0ms reposition!
+            # All bubbles already cached (e.g. slight scroll or 1-char OCR jitter) -> 0ms!
             if not uncached_indices:
+                self._live_last_norm_all = norm_all
+                self._live_last_boxes = centers
+                self.live_state_changed.emit("watching")
                 self.result_updated.emit(self._snapshot(result))
                 return
 
@@ -233,37 +349,77 @@ class SnipPipeline(QObject):
             if not self._live_active or self._is_stale(req_id):
                 return
 
+            is_remote = self.translator.is_remote_api
+            if is_remote:
+                self._live_last_api_ts = time.monotonic()
+                self.live_state_changed.emit("translating")
+                self._emit_status("API...", "#F2CC60", f"Translating {len(uncached_indices)} item(s) via {self.translator.provider}")
+            else:
+                self.live_state_changed.emit("translating")
+
             t0 = time.perf_counter()
             update_lock = threading.Lock()
             to_translate = [bubbles[i].original for i in uncached_indices]
 
-            def on_item_done(local_i: int, translated: str):
+            def on_item_done(local_i: int, translated: str, succeeded: bool):
                 if not self._live_active or self._is_stale(req_id):
                     return
+                if not succeeded:
+                    return
                 global_i = uncached_indices[local_i]
-                key = f"{target_lang}:{norm_parts[global_i]}"
                 with update_lock:
                     bubbles[global_i].translated = translated
                     bubbles[global_i].done = True
-                    self._live_bubble_cache[key] = translated
-                    if len(self._live_bubble_cache) > 1000:
-                        self._live_bubble_cache.pop(next(iter(self._live_bubble_cache)))
+                    self._store_live_cache(target_lang, norm_parts[global_i], translated)
                     snap = self._snapshot(result)
                 self.result_updated.emit(snap)
 
-            self.translator.translate_parallel(
+            batch_res = self.translator.translate_parallel_detailed(
                 to_translate,
                 target_lang=target_lang,
                 on_item_done=on_item_done,
                 cancel_check=lambda: (not self._live_active) or self._is_stale(req_id),
+                timeout_s=self._api_timeout_s if is_remote else None,
+                is_live=True,
             )
 
-            if self._live_active and not self._is_stale(req_id):
-                result.elapsed_s = time.perf_counter() - t0
-                self.result_updated.emit(self._snapshot(result))
-                self.status_changed.emit(f"L {result.elapsed_s:.1f}s", "#7EE787")
+            if not self._live_active or self._is_stale(req_id):
+                return
+
+            if batch_res.error is not None:
+                # Do NOT lock _live_last_norm_all or poison cache; mark dirty so it retries cleanly!
+                self._live_dirty = True
+                self._live_last_processed_thumb = None
+                err = batch_res.error
+                color = "#F2CC60" if err.code == "429" else "#FF6B6B"
+                self.live_state_changed.emit("error")
+                self._emit_status(err.short_label, color, err.detail)
+                # Still emit any bubbles that DID succeed (cached or partial chunk)
+                if any(b.done for b in bubbles):
+                    self.result_updated.emit(self._snapshot(result))
+                return
+
+            # All requested bubbles succeeded (or had no hard error)
+            if len(batch_res.succeeded_indices) == len(to_translate):
+                self._live_last_norm_all = norm_all
+                self._live_last_boxes = centers
+            else:
+                # Partial parse miss: allow next tick to retry missing items
+                self._live_dirty = True
+
+            result.elapsed_s = time.perf_counter() - t0
+            self.live_state_changed.emit("watching")
+            self.result_updated.emit(self._snapshot(result))
+            self._emit_status(
+                f"L {result.elapsed_s:.1f}s",
+                "#7EE787",
+                f"Live translated {len(bubbles)} item(s) in {result.elapsed_s:.2f}s ({self.translator.provider})",
+            )
         except Exception as e:
-            print(f"[Live Overlay Error] {e}")
+            log.exception("Live overlay worker error: %s", e)
+            self._live_dirty = True
+            self.live_state_changed.emit("error")
+            self._emit_status("Live Err", "#FF6B6B", str(e))
         finally:
             self._live_busy.clear()
 
@@ -274,11 +430,12 @@ class SnipPipeline(QObject):
             self.direct_updated.emit("", True)
             return
         req_id = self.cancel_active()
-        self.status_changed.emit("...", "#F2CC60")
+        self._emit_status("...", "#F2CC60", f"Translating text via {self.translator.provider}")
         threading.Thread(
             target=self._direct_worker,
             args=(req_id, clean, target_lang),
             daemon=True,
+            name="direct-worker",
         ).start()
 
     def _direct_worker(self, req_id: int, text: str, target_lang: str):
@@ -302,13 +459,18 @@ class SnipPipeline(QObject):
                     last_emit = now
 
             if not self._is_stale(req_id):
+                if not latest and self.translator.last_error is not None:
+                    err = self.translator.last_error
+                    self.direct_updated.emit(f"[Error] {err.detail}", True)
+                    self._emit_status(err.short_label, "#FF6B6B", err.detail)
+                    return
                 dt = time.perf_counter() - t0
                 self.direct_updated.emit(latest, True)
-                self.status_changed.emit(f"{dt:.2f}s", "#7EE787")
+                self._emit_status(f"{dt:.2f}s", "#7EE787", f"Translated in {dt:.2f}s ({self.translator.provider})")
         except Exception as e:
-            print(f"[Direct Translate Error] {e}")
-            self.direct_updated.emit("", True)
-            self.status_changed.emit("Error", "#FF6B6B")
+            log.exception("Direct translate error: %s", e)
+            self.direct_updated.emit(f"[Error] {e}", True)
+            self._emit_status("Error", "#FF6B6B", str(e))
 
     def _worker(
         self,
@@ -322,17 +484,16 @@ class SnipPipeline(QObject):
         try:
             img_h, img_w = image_bgr.shape[:2]
             if img_w <= 0 or img_h <= 0:
-                self.status_changed.emit("Ready", "#7EE787")
+                self._emit_status("Ready", "#7EE787")
                 return
 
             raw_bubbles = self.ocr.detect_paragraphs(image_bgr)
             if self._is_stale(req_id):
                 return
             if not raw_bubbles:
-                self.status_changed.emit("No text", "#8899AA")
+                self._emit_status("No text", "#8899AA", "No text detected in selected region")
                 return
 
-            # Exact physical-image -> logical-screen coordinate mapping (zero DPI offset!)
             sx = snip_rect.width() / img_w
             sy = snip_rect.height() / img_h
 
@@ -361,18 +522,18 @@ class SnipPipeline(QObject):
                 bubbles=bubbles,
             )
 
-            # Emit immediately so UI shows placeholders at exact bubble positions
-            self.status_changed.emit(f"0/{len(bubbles)}", "#F2CC60")
+            self._emit_status(f"0/{len(bubbles)}", "#F2CC60", f"Translating {len(bubbles)} item(s)")
             self.result_updated.emit(self._snapshot(result))
 
             self._server_ready.wait(timeout=65)
             if self._is_stale(req_id):
                 return
 
-            # Single bubble in Pointer mode -> live token streaming (~110ms TTFT)
-            if len(bubbles) == 1 and mode == DisplayMode.POINTER:
+            # Single bubble in Overlay or Point mode -> live token streaming
+            if len(bubbles) == 1:
                 result.is_streaming_single = True
                 last_emit = 0.0
+                got_any = False
                 for partial in self.translator.translate_single_stream(
                     bubbles[0].original,
                     target_lang=target_lang,
@@ -380,6 +541,7 @@ class SnipPipeline(QObject):
                 ):
                     if self._is_stale(req_id):
                         return
+                    got_any = True
                     result.stream_text = partial
                     bubbles[0].translated = partial
                     now = time.perf_counter()
@@ -388,17 +550,28 @@ class SnipPipeline(QObject):
                         last_emit = now
 
                 if not self._is_stale(req_id):
+                    if not got_any and self.translator.last_error is not None:
+                        err = self.translator.last_error
+                        bubbles[0].translated = f"[{err.short_label}] {bubbles[0].original}"
+                        bubbles[0].done = True
+                        self.result_updated.emit(self._snapshot(result))
+                        self._emit_status(err.short_label, "#FF6B6B", err.detail)
+                        return
                     bubbles[0].done = True
                     result.elapsed_s = time.perf_counter() - t0
                     self.result_updated.emit(self._snapshot(result))
-                    self.status_changed.emit(f"{result.elapsed_s:.2f}s", "#7EE787")
+                    self._emit_status(
+                        f"{result.elapsed_s:.2f}s",
+                        "#7EE787",
+                        f"Translated in {result.elapsed_s:.2f}s ({self.translator.provider})",
+                    )
                 return
 
-            # Multi-bubble or Overlay / Side-by-Side -> 4-way parallel continuous batching
+            # Multi-bubble or Overlay -> parallel slots (local) or chunked JSON batch (API)
             update_lock = threading.Lock()
             texts = [b.original for b in bubbles]
 
-            def on_item_done(idx: int, translated: str):
+            def on_item_done(idx: int, translated: str, succeeded: bool):
                 if self._is_stale(req_id):
                     return
                 with update_lock:
@@ -406,10 +579,10 @@ class SnipPipeline(QObject):
                     bubbles[idx].done = True
                     done_n = result.done_count
                     snap = self._snapshot(result)
-                self.status_changed.emit(f"{done_n}/{len(bubbles)}", "#F2CC60")
+                self._emit_status(f"{done_n}/{len(bubbles)}", "#F2CC60")
                 self.result_updated.emit(snap)
 
-            self.translator.translate_parallel(
+            batch_res = self.translator.translate_parallel_detailed(
                 texts,
                 target_lang=target_lang,
                 on_item_done=on_item_done,
@@ -419,11 +592,20 @@ class SnipPipeline(QObject):
             if not self._is_stale(req_id):
                 result.elapsed_s = time.perf_counter() - t0
                 self.result_updated.emit(self._snapshot(result))
-                self.status_changed.emit(f"{result.elapsed_s:.2f}s", "#7EE787")
+                if batch_res.error is not None:
+                    err = batch_res.error
+                    color = "#F2CC60" if err.code == "429" else "#FF6B6B"
+                    self._emit_status(err.short_label, color, err.detail)
+                else:
+                    self._emit_status(
+                        f"{result.elapsed_s:.2f}s",
+                        "#7EE787",
+                        f"Translated {len(bubbles)} item(s) in {result.elapsed_s:.2f}s ({self.translator.provider})",
+                    )
 
         except Exception as e:
-            print(f"[Pipeline Error] {e}")
-            self.status_changed.emit("Error", "#FF6B6B")
+            log.exception("Snip pipeline error: %s", e)
+            self._emit_status("Error", "#FF6B6B", str(e))
 
     @staticmethod
     def _snapshot(res: SnipResult) -> SnipResult:

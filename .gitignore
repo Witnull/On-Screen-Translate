@@ -27,6 +27,7 @@ htmlcov/
 /autosaves/
 /build/
 /dist/
+/logs/
 *.log
 
 # Editor and operating system files

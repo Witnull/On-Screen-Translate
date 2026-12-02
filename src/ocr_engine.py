@@ -1,7 +1,8 @@
 import re
 import threading
+import cv2
 import numpy as np
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Tuple
 from rapidocr_onnxruntime import RapidOCR
 
 _LIST_PREFIX_RE = re.compile(
@@ -28,27 +29,51 @@ class OCREngine:
         self,
         min_confidence: float = 0.45,
         min_text_len: int = 2,
-        det_limit_side_len: int = 736,
+        det_limit_side_len: int = 1280,
         rec_batch_num: int = 16,
     ):
         self.min_confidence = min_confidence
         self.min_text_len = min_text_len
         self._lock = threading.Lock()
 
+        ocr_kwargs = dict(
+            use_cls=False,
+            det_limit_type="max",
+            det_limit_side_len=det_limit_side_len,
+            det_unclip_ratio=1.6,
+            rec_batch_num=rec_batch_num,
+        )
         try:
             self.engine = RapidOCR(
                 det_use_dml=True,
                 rec_use_dml=True,
-                use_cls=False,
-                det_limit_side_len=det_limit_side_len,
-                rec_batch_num=rec_batch_num,
+                **ocr_kwargs,
             )
         except Exception:
-            self.engine = RapidOCR(
-                use_cls=False,
-                det_limit_side_len=det_limit_side_len,
-                rec_batch_num=rec_batch_num,
+            self.engine = RapidOCR(**ocr_kwargs)
+
+    @staticmethod
+    def _preprocess_for_ocr(image_np: np.ndarray) -> Tuple[np.ndarray, float, int]:
+        """
+        Keeps OCR both fast (~15-130ms) and accurate on tight/small snips:
+        1. Gently upscales very small snips (1.5x) without exceeding 1280px.
+        2. Adds a 12px replicated border so characters touching the snip edge aren't clipped.
+        """
+        h, w = image_np.shape[:2]
+        scale = 1.0
+        if min(h, w) < 90 and max(h, w) < 800:
+            scale = 1.5
+            proc = cv2.resize(
+                image_np,
+                (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+                interpolation=cv2.INTER_CUBIC,
             )
+        else:
+            proc = image_np
+
+        pad = 12
+        proc = cv2.copyMakeBorder(proc, pad, pad, pad, pad, cv2.BORDER_REPLICATE)
+        return proc, scale, pad
 
     def warmup(self):
         """Compiles DirectML shaders once so the first user snip has zero cold-start lag."""
@@ -61,14 +86,17 @@ class OCREngine:
 
     def detect_text(self, image_np: np.ndarray) -> List[Dict[str, Any]]:
         """
-        Runs OCR on a BGR/RGB numpy array.
-        Returns line-level text boxes.
+        Runs OCR on a BGR/RGB numpy array with edge-padding and small-snip upscaling.
+        Returns line-level text boxes mapped back to exact original image coordinates.
         """
         if image_np is None or image_np.size == 0:
             return []
 
+        orig_h, orig_w = image_np.shape[:2]
+        proc_img, scale, pad = self._preprocess_for_ocr(image_np)
+
         with self._lock:
-            result, _ = self.engine(image_np, use_cls=False)
+            result, _ = self.engine(proc_img, use_cls=False)
 
         if not result:
             return []
@@ -89,10 +117,15 @@ class OCREngine:
             if text.isdigit() or not any(c.isalnum() for c in text):
                 continue
 
-            x_min = int(min(pt[0] for pt in dt_boxes))
-            x_max = int(max(pt[0] for pt in dt_boxes))
-            y_min = int(min(pt[1] for pt in dt_boxes))
-            y_max = int(max(pt[1] for pt in dt_boxes))
+            x_min = int(round((min(pt[0] for pt in dt_boxes) - pad) / scale))
+            x_max = int(round((max(pt[0] for pt in dt_boxes) - pad) / scale))
+            y_min = int(round((min(pt[1] for pt in dt_boxes) - pad) / scale))
+            y_max = int(round((max(pt[1] for pt in dt_boxes) - pad) / scale))
+
+            x_min = max(0, min(x_min, orig_w - 1))
+            y_min = max(0, min(y_min, orig_h - 1))
+            x_max = max(x_min + 1, min(x_max, orig_w))
+            y_max = max(y_min + 1, min(y_max, orig_h))
 
             text_boxes.append({
                 "text": text,
@@ -153,13 +186,22 @@ class OCREngine:
                 x2, y2, w2, h2 = lines[j]["box"]
                 r2, b2 = x2 + w2, y2 + h2
 
-                ref_h = max(12, min(h1, h2))
+                min_h = max(8, min(h1, h2))
+                max_h = max(h1, h2)
+                # Never merge different typography levels (e.g. heading + small subtitle/badge)
+                if max_h / min_h > 1.35:
+                    continue
+
+                ref_h = max(12, min_h)
                 v_gap = max(y1 - b2, y2 - b1)
                 h_gap = max(x1 - r2, x2 - r1)
                 v_overlap = min(b1, b2) - max(y1, y2)
+                h_overlap = min(r1, r2) - max(x1, x2)
 
-                # Case A: Same horizontal line split into two fragments
-                if v_overlap >= ref_h * 0.45 and h_gap <= max(24, int(ref_h * 1.35)):
+                # Case A: Same horizontal line split into two close word fragments
+                # Keep gap tight so side-by-side UI buttons/badges/columns stay separate!
+                max_inline_gap = min(14, max(6, int(ref_h * 0.60)))
+                if v_overlap >= ref_h * 0.55 and h_gap <= max_inline_gap:
                     union(i, j)
                     continue
 
@@ -169,11 +211,19 @@ class OCREngine:
                 if is_list_item[lower_idx]:
                     continue
 
-                # Tighter vertical gap keeps spaced vertical menus/lists as separate items
-                # while still clustering multi-line manga bubbles and paragraphs
-                max_v_gap = min(line_gap_threshold, max(10, int(ref_h * 0.58)))
-                max_h_margin = max(16, int(ref_h * 0.85))
-                if v_gap <= max_v_gap and h_gap <= max_h_margin:
+                # Must genuinely overlap horizontally (prevents merging separate columns/cards)
+                min_w = max(1, min(w1, w2))
+                if h_overlap < min_w * 0.25:
+                    continue
+
+                # Require either left-edge alignment (paragraphs) or center alignment (manga bubbles)
+                left_aligned = abs(x1 - x2) <= max(14, int(ref_h * 1.1))
+                center_aligned = abs((x1 + w1 * 0.5) - (x2 + w2 * 0.5)) <= max(20, int(ref_h * 1.5))
+                if not (left_aligned or center_aligned):
+                    continue
+
+                max_v_gap = min(line_gap_threshold, max(6, int(ref_h * 0.42)))
+                if v_gap <= max_v_gap:
                     union(i, j)
 
         clusters: Dict[int, List[Dict[str, Any]]] = {}

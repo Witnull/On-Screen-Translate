@@ -13,7 +13,7 @@
       },
       "openrouter": {
         "base_url": "https://openrouter.ai/api/v1",
-        "model": "inclusionai/ling-3.2-flash:free",
+        "model": "google/gemma-4-26b-a4b-it:free",
         "api_key_env": "OPENROUTER_API_KEY"
       },
       "gemini": {
@@ -48,7 +48,7 @@
     "port": 8080,
     "gpu_layers": "auto",
     "ctx_size": 4096,
-    "threads": 4,
+    "threads": "auto",
     "parallel_slots": "auto",
     "kv_cache_type": "q8_0",
     "cache_reuse": 256,
@@ -63,13 +63,21 @@
     "max_batch_size": 12,
     "cache_size": 2000
   },
+  "live": {
+    "poll_interval_ms": 250,
+    "api_min_interval_s": 1.2,
+    "api_settle_ticks": 2,
+    "api_timeout_s": 25.0,
+    "similarity_threshold": 0.88,
+    "fuzzy_cache_threshold": 0.92
+  },
   "ocr": {
     "min_box_confidence": 0.45,
     "min_text_len": 2
   },
   "overlay": {
     "display_mode": "overlay",
-    "font_size": 13,
+    "font_size": 12,
     "font_family": "Segoe UI",
     "bg_color": [
       18,
@@ -89,8 +97,12 @@
       240,
       180
     ],
-    "border_radius": 6,
-    "padding": 5
+    "border_radius": 3,
+    "padding": 2,
+    "hud_pos": [
+      971,
+      146
+    ]
   },
   "hotkeys": {
     "snip": "alt+q",

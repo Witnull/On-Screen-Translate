@@ -1,6 +1,17 @@
 @echo off
 cd /d "%~dp0"
-echo Starting Screen Auto-Translator...
-call venv\Scripts\activate.bat
-python src\main.py
-pause
+title ScreenHelper
+
+if not exist "venv\Scripts\python.exe" (
+    echo First-time setup required. Launching setup.bat...
+    call setup.bat
+    exit /b %errorlevel%
+)
+
+echo Starting ScreenHelper...
+"venv\Scripts\python.exe" src\main.py
+if errorlevel 1 (
+    echo.
+    echo ScreenHelper exited with an error. Check logs\screenhelper.log for details.
+    pause
+)

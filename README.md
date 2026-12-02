@@ -1,4 +1,4 @@
-﻿# ScreenHelper
+# ScreenHelper
 
 ![Platform: Windows 10+](https://img.shields.io/badge/platform-Windows%2010%2B-0078D4?style=flat-square)
 ![Python: 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white)
@@ -25,13 +25,12 @@ Translate screen text into **Vietnamese or English** with OCR and local or API-b
 
 ## Quick start
 
-Requires **Windows 10+** and **Python 3.10+**.
+Requires **Windows 10+** (Python 3.10+ will be auto-installed if missing).
 
-1. Run [`setup.bat`](./setup.bat).
-2. Configure a backend in [`config.json`](./config.json):
-   - **Local:** set `api.provider` to `local` and configure the server and GGUF model paths. Supply binaries and models separately.
-   - **API:** select a preset, set its model, and add the key named by `api_key_env` to `.env`.
-3. Run [`run.bat`](./run.bat) and press **Alt + Q** to translate a region.
+1. **Double-click [`setup.bat`](./setup.bat)** — it installs everything automatically, lets you choose an API provider (e.g. Gemini, OpenRouter, OpenAI) or Local GPU, pastes & tests your API key, and can create a Desktop shortcut.
+2. **Start ScreenHelper** using the Desktop shortcut, [`run_background.vbs`](./run_background.vbs) (silent), or [`run.bat`](./run.bat) (console), then press **Alt + Q** to translate any region on screen.
+
+> **Using Local GPU?** Place `llama-server.exe` in `exe\llama-windows-x64-cuda12.4\` and your `.gguf` model in `model\` — `setup.bat` will detect it automatically.
 
 ## Controls
 

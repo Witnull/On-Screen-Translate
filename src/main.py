@@ -1,3 +1,5 @@
+import ctypes
+from ctypes import wintypes
 import os
 import sys
 import signal
@@ -12,7 +14,8 @@ import pystray
 from pystray import MenuItem as item, Menu
 import keyboard
 
-from config import ROOT_DIR, load_config, load_dotenv
+from config import ROOT_DIR, load_config, load_dotenv, resolve_provider_settings, save_config
+from logger import setup_logging, get_logger
 from models import DisplayMode
 from server_manager import LlamaServerManager
 from capture import capture_qt_region
@@ -20,6 +23,36 @@ from ocr_engine import OCREngine
 from translator import LLMTranslator
 from pipeline import SnipPipeline
 from ui import MiniHud, SnipOverlay, DisplayManager, DirectTranslateDropdown
+
+log = get_logger("app")
+
+_ERROR_ALREADY_EXISTS = 183
+
+
+def _acquire_single_instance_mutex(name: str = "Local\\ScreenHelper_SingleInstance_Mutex"):
+    """Prevents multiple concurrent ScreenHelper instances on Windows."""
+    if os.name != "nt":
+        return None
+    try:
+        kernel32 = ctypes.windll.kernel32
+        kernel32.CreateMutexW.restype = wintypes.HANDLE
+        handle = kernel32.CreateMutexW(None, False, name)
+        if not handle:
+            return None
+        if kernel32.GetLastError() == _ERROR_ALREADY_EXISTS:
+            kernel32.CloseHandle(handle)
+            return False
+        return int(handle)
+    except Exception:
+        return None
+
+
+def _release_mutex(handle):
+    if os.name == "nt" and isinstance(handle, int) and handle:
+        try:
+            ctypes.windll.kernel32.CloseHandle(wintypes.HANDLE(handle))
+        except Exception:
+            pass
 
 
 def create_tray_icon_image():
@@ -49,18 +82,24 @@ class AppSignals(QObject):
     set_lang = pyqtSignal(str)
     clear = pyqtSignal()
     toggle_hud = pyqtSignal()
+    reload_cfg = pyqtSignal()
+    open_logs = pyqtSignal()
+    open_cfg = pyqtSignal()
     quit_app = pyqtSignal()
-    hud_status = pyqtSignal(str, str)
+    hud_status = pyqtSignal(str, str, str)  # (text, color, tooltip)
+    api_probe_done = pyqtSignal(int, str, bool, float, object, bool)  # (gen, provider, ok, dt, err, resume_live)
 
 
 class ScreenHelperApp:
-    def __init__(self):
+    def __init__(self, instance_mutex=None):
         t_boot = time.perf_counter()
+        self._instance_mutex = instance_mutex
         self.config = load_config(ROOT_DIR)
         self.is_running = True
 
         api_cfg = self.config.get("api", {})
         trans_cfg = self.config.get("translation", {})
+        live_cfg = self.config.get("live", {})
         ocr_cfg = self.config.get("ocr", {})
         overlay_cfg = self.config.get("overlay", {})
 
@@ -68,9 +107,11 @@ class ScreenHelperApp:
         self.mode = DisplayMode.from_str(overlay_cfg.get("display_mode", "overlay"))
         self.provider = (api_cfg.get("provider") or "local").strip().lower()
 
-        # 1. Core services: local llama-server OR external API (OpenRouter, Gemini, Ollama, OpenAI, custom)
+        # 1. Core services: local llama-server OR external API
         self._server_ready = threading.Event()
+        self._probe_gen = 0
         self.server_mgr: LlamaServerManager | None = None
+        missing_key_env = ""
 
         if self.provider == "local":
             self.server_mgr = LlamaServerManager(self.config, ROOT_DIR)
@@ -79,17 +120,22 @@ class ScreenHelperApp:
             api_key = ""
             parallel_slots = self.server_mgr.parallel_slots
         else:
-            preset = api_cfg.get("presets", {}).get(self.provider, {})
-            base_url = (api_cfg.get("base_url") or preset.get("base_url") or "").strip()
-            api_model = (api_cfg.get("model") or preset.get("model") or "").strip()
-            key_env = (api_cfg.get("api_key_env") or preset.get("api_key_env") or "").strip()
-            api_key = (api_cfg.get("api_key") or (os.environ.get(key_env, "") if key_env else "")).strip()
+            base_url, api_model, api_key, key_env = resolve_provider_settings(
+                self.config, self.provider
+            )
             parallel_slots = 4
             if not base_url:
                 raise ValueError(f"No base_url configured for api.provider='{self.provider}'")
-            print(f"[App] Using external API provider: {self.provider} ({api_model or 'default'} @ {base_url})")
+            log.info(
+                "Using external API provider: %s (%s @ %s)",
+                self.provider, api_model or "default", base_url,
+            )
             if key_env and not api_key:
-                print(f"[App Warning] API key not set! Set api.api_key in config.json or env var {key_env}.")
+                missing_key_env = key_env
+                log.warning(
+                    "API key not set for %s! Set api.api_key in config.json or env var %s.",
+                    self.provider, key_env,
+                )
 
         self.translator = LLMTranslator(
             base_url=base_url,
@@ -102,13 +148,13 @@ class ScreenHelperApp:
             api_key=api_key,
         )
 
-        print("[App] Initializing DirectML OCR Engine...")
+        log.info("Initializing DirectML OCR Engine...")
         min_conf = ocr_cfg.get("min_box_confidence", ocr_cfg.get("min_confidence", 0.45))
         self.ocr = OCREngine(
             min_confidence=min_conf,
             min_text_len=ocr_cfg.get("min_text_len", 2),
         )
-        threading.Thread(target=self.ocr.warmup, daemon=True).start()
+        threading.Thread(target=self.ocr.warmup, daemon=True, name="ocr-warmup").start()
 
         # 2. Qt Application & Unified UI
         self.qt_app = QApplication(sys.argv)
@@ -120,26 +166,37 @@ class ScreenHelperApp:
         self._available_backends = ["local"] + presets
         if self.provider not in self._available_backends:
             self._available_backends.append(self.provider)
+
+        saved_pos = overlay_cfg.get("hud_pos")
+        initial_pos = (
+            (int(saved_pos[0]), int(saved_pos[1]))
+            if isinstance(saved_pos, list) and len(saved_pos) == 2
+            else None
+        )
         self.hud = MiniHud(
             initial_mode=self.mode,
             initial_lang=self.target_lang,
             initial_backend=self.provider,
             backends=self._available_backends,
+            initial_pos=initial_pos,
         )
         self.direct_box = DirectTranslateDropdown()
         self.direct_box.set_language(self.target_lang)
-        self.pipeline = SnipPipeline(self.ocr, self.translator, self._server_ready)
+        self.pipeline = SnipPipeline(
+            self.ocr, self.translator, self._server_ready, live_config=live_cfg
+        )
 
         # Live overlay watcher state (manga + subtitles)
         self._snip_for_live = False
         self._live_watch_rect: QRect | None = None
         self._live_timer = QTimer()
-        self._live_timer.setInterval(250)
+        self._live_timer.setInterval(max(120, int(live_cfg.get("poll_interval_ms", 250))))
         self._live_timer.timeout.connect(self._on_live_tick)
 
         # Wire pipeline -> Display, Direct Dropdown & HUD
         self.pipeline.result_updated.connect(self.display.show_result)
         self.pipeline.live_cleared.connect(self.display.overlay.clear_bubbles_only)
+        self.pipeline.live_state_changed.connect(self.display.overlay.set_live_state)
         self.pipeline.direct_updated.connect(self.direct_box.set_output)
         self.pipeline.status_changed.connect(self.hud.set_status)
 
@@ -157,6 +214,7 @@ class ScreenHelperApp:
         self.hud.clear_clicked.connect(self._clear_all)
         self.hud.quit_clicked.connect(self.quit)
         self.hud.moved.connect(self._sync_direct_pos)
+        self.hud.move_finished.connect(self._save_hud_pos)
         self.direct_box.translate_requested.connect(self._on_direct_translate)
         self.direct_box.closed.connect(lambda: self.hud.set_direct_open(False))
         self.hud.show()
@@ -171,15 +229,26 @@ class ScreenHelperApp:
         self.signals.set_lang.connect(self._set_lang)
         self.signals.clear.connect(self._clear_all)
         self.signals.toggle_hud.connect(self._toggle_hud)
+        self.signals.reload_cfg.connect(self._reload_config)
+        self.signals.open_logs.connect(self._open_logs_folder)
+        self.signals.open_cfg.connect(self._open_config_file)
         self.signals.quit_app.connect(self.quit)
         self.signals.hud_status.connect(self.hud.set_status)
+        self.signals.api_probe_done.connect(self._on_api_probe_done)
 
         # 3. Boot llama-server in background (only when provider == "local")
         if self.server_mgr is not None:
-            threading.Thread(target=self._boot_server, daemon=True).start()
+            threading.Thread(target=self._boot_server, daemon=True, name="server-boot").start()
         else:
             self._server_ready.set()
-            self.hud.set_status(self.provider[:6].upper(), "#7EE787")
+            if missing_key_env:
+                self.hud.set_status(
+                    "No Key",
+                    "#F2CC60",
+                    f"Missing API key ({missing_key_env}). Add it to .env and click Reload Config.",
+                )
+            else:
+                self._start_api_probe(self.provider, api_model, resume_live=False)
 
         # 4. Hotkeys & System Tray
         self._setup_hotkeys()
@@ -195,28 +264,33 @@ class ScreenHelperApp:
         self._sigint_timer.timeout.connect(lambda: None)
         self._sigint_timer.start(200)
 
-        print(
-            f"[App] Ready in {time.perf_counter() - t_boot:.2f}s | "
-            f"Mode: {self.mode.value} | Target: {self.target_lang.upper()}"
+        log.info(
+            "Ready in %.2fs | Provider: %s | Mode: %s | Target: %s",
+            time.perf_counter() - t_boot,
+            self.provider,
+            self.mode.value,
+            self.target_lang.upper(),
         )
-        print("[App] Controls:")
-        print("  - [Alt+Q] or HUD Snip: Snip manga/text region (parallel translate)")
-        print("  - [Alt+W] or HUD ▶ Live: Realtime subtitle snip (watch zone for changes)")
-        print("  - [Ctrl+Alt+M] or HUD: Switch mode (Overlay / Point)")
-        print("  - HUD [Text ▾]: Open direct text input translation box")
-        print("  - [Ctrl+Alt+L] or HUD: Switch target language (VI <-> EN)")
-        print("  - [Ctrl+Alt+C] or HUD Clear: Clear active overlay")
-        print("  - HUD [✕] or [Ctrl+C]: Terminate cleanly")
+
+    def _persist_prefs(self):
+        self.config.setdefault("api", {})["provider"] = self.provider
+        self.config.setdefault("translation", {})["target_language"] = self.target_lang
+        self.config.setdefault("overlay", {})["display_mode"] = self.mode.value
+        save_config(self.config, ROOT_DIR)
+
+    def _save_hud_pos(self, x: int, y: int):
+        self.config.setdefault("overlay", {})["hud_pos"] = [int(x), int(y)]
+        save_config(self.config, ROOT_DIR)
 
     def _boot_server(self):
         try:
-            print("[App] Starting llama-server...")
+            log.info("Starting llama-server...")
             self.server_mgr.start()
             self.translator.warmup()
-            self.signals.hud_status.emit("Ready", "#7EE787")
+            self.signals.hud_status.emit("Ready", "#7EE787", "Local llama-server ready")
         except Exception as e:
-            print(f"[App Error] llama-server failed: {e}")
-            self.signals.hud_status.emit("Error", "#FF6B6B")
+            log.error("llama-server failed: %s", e)
+            self.signals.hud_status.emit("Srv Err", "#FF6B6B", f"llama-server failed: {e}")
         finally:
             self._server_ready.set()
 
@@ -230,7 +304,7 @@ class ScreenHelperApp:
             keyboard.add_hotkey(hk.get("switch_language", "ctrl+alt+l"), self.signals.toggle_lang.emit)
             keyboard.add_hotkey(hk.get("clear_overlay", "ctrl+alt+c"), self.signals.clear.emit)
         except Exception as e:
-            print(f"[Hotkey Warning] {e}")
+            log.warning("Hotkey setup warning: %s", e)
 
     def _on_direct_toggled(self, is_open: bool):
         if is_open:
@@ -259,10 +333,10 @@ class ScreenHelperApp:
         self.snipper.start_snip()
 
     def _toggle_live_snip(self):
-        """Toggles Realtime Subtitle Snip: if active -> stop; else select subtitle zone."""
+        """Toggles Realtime Subtitle/Manga Snip: if active -> stop; else select zone."""
         if self._live_watch_rect is not None:
             self._stop_live_watch()
-            self.hud.set_status("Ready", "#7EE787")
+            self.hud.set_status("Ready", "#7EE787", "Live watch stopped")
             return
         self._snip_for_live = True
         self.pipeline.cancel_active()
@@ -301,7 +375,6 @@ class ScreenHelperApp:
             self._snip_for_live = False
             if getattr(self, "_hud_was_visible", True):
                 self.hud.show()
-            # Ensure Overlay mode is active for Live manga/subtitle overlay
             if self.mode != DisplayMode.OVERLAY:
                 self._set_mode(DisplayMode.OVERLAY)
             self._live_watch_rect = QRect(global_rect)
@@ -317,7 +390,7 @@ class ScreenHelperApp:
             self.hud.show()
 
         if image_bgr is None or image_bgr.size == 0:
-            self.hud.set_status("Err", "#FF6B6B")
+            self.hud.set_status("Err", "#FF6B6B", "Screen capture returned empty image")
             return
 
         self.pipeline.process_snip(image_bgr, global_rect, self.mode, self.target_lang)
@@ -326,21 +399,61 @@ class ScreenHelperApp:
         self.mode = mode
         self.hud.set_mode(mode)
         self.display.set_mode(mode)
+        self._persist_prefs()
         if self.tray_icon:
             self.tray_icon.update_menu()
 
-    def _switch_backend(self, provider: str):
+    def _start_api_probe(self, provider: str, model: str, resume_live: bool = False):
+        """Tests the newly selected API backend asynchronously before showing Ready."""
+        self._probe_gen += 1
+        gen = self._probe_gen
+        self.hud.set_status(
+            "Testing",
+            "#F2CC60",
+            f"Testing connection to {provider} ({model or 'default'})...",
+        )
+
+        def _worker():
+            ok, dt, err = self.translator.test_connection(timeout_s=10.0)
+            self.signals.api_probe_done.emit(gen, provider, ok, dt, err, resume_live)
+
+        threading.Thread(target=_worker, daemon=True, name="api-probe").start()
+
+    def _on_api_probe_done(
+        self, gen: int, provider: str, ok: bool, dt: float, err, resume_live: bool
+    ):
+        if gen != self._probe_gen or provider != self.provider:
+            return
+        if ok:
+            self.hud.set_status(
+                "Ready",
+                "#7EE787",
+                f"Verified {provider} ({self.translator.model or 'default'}) in {dt:.2f}s",
+            )
+            if resume_live and self._live_watch_rect is not None:
+                self.pipeline.start_live_session()
+                self._on_live_tick()
+        else:
+            short = err.short_label if err else "API Err"
+            detail = err.detail if err else f"Connection test failed for {provider}"
+            color = "#F2CC60" if (err and err.code == "429") else "#FF6B6B"
+            self.hud.set_status(short, color, detail)
+
+    def _switch_backend(self, provider: str, force_reload: bool = False):
         """Live-switches between Local GPU (llama-server) and any API preset."""
         provider = (provider or "local").strip().lower()
-        if provider == self.provider:
+        if provider == self.provider and not force_reload:
             return
+
+        was_live = self._live_watch_rect is not None
         self.pipeline.cancel_active()
+        self._probe_gen += 1  # Invalidate any in-flight API probe from previous backend
         self.provider = provider
         self.hud.set_backend(provider)
 
         if provider == "local":
             self._server_ready.clear()
-            self.hud.set_status("Loading", "#F2CC60")
+            self.hud.set_status("Loading", "#F2CC60", "Starting local llama-server...")
             if self.server_mgr is None:
                 self.server_mgr = LlamaServerManager(self.config, ROOT_DIR)
             else:
@@ -349,23 +462,21 @@ class ScreenHelperApp:
                 base_url=f"http://{self.server_mgr.host}:{self.server_mgr.port}",
                 provider="local",
             )
-            threading.Thread(target=self._boot_server, daemon=True).start()
-            print("[App] Switched backend -> Local (llama-server)")
+            threading.Thread(target=self._boot_server, daemon=True, name="server-boot").start()
+            log.info("Switched backend -> Local (llama-server)")
+            if was_live and self._live_watch_rect is not None:
+                self.pipeline.start_live_session()
+                self._on_live_tick()
         else:
-            # Reload .env so newly added API keys work immediately without restarting
             load_dotenv(ROOT_DIR)
-            # Stop local llama-server to immediately free GPU VRAM when using cloud API
             if self.server_mgr is not None:
                 self.server_mgr.stop()
-            api_cfg = self.config.get("api", {})
-            preset = api_cfg.get("presets", {}).get(provider, {})
-            base_url = (preset.get("base_url") or api_cfg.get("base_url") or "").strip()
-            api_model = (preset.get("model") or api_cfg.get("model") or "").strip()
-            key_env = (preset.get("api_key_env") or api_cfg.get("api_key_env") or "").strip()
-            api_key = (api_cfg.get("api_key") or (os.environ.get(key_env, "") if key_env else "")).strip()
+            base_url, api_model, api_key, key_env = resolve_provider_settings(
+                self.config, provider
+            )
 
             if not base_url:
-                self.hud.set_status("No URL", "#FF6B6B")
+                self.hud.set_status("No URL", "#FF6B6B", f"No base_url configured for '{provider}'")
                 return
             self.translator.switch_backend(
                 base_url=base_url,
@@ -375,14 +486,41 @@ class ScreenHelperApp:
             )
             self._server_ready.set()
             if key_env and not api_key:
-                self.hud.set_status("No Key", "#F2CC60")
-                print(f"[App Warning] Switched to {provider}, but {key_env} / api.api_key is empty!")
+                self.hud.set_status(
+                    "No Key",
+                    "#F2CC60",
+                    f"Missing API key ({key_env}). Add it to .env and reload.",
+                )
+                log.warning("Switched to %s, but %s is empty!", provider, key_env)
             else:
-                self.hud.set_status("Ready", "#7EE787")
-                print(f"[App] Switched backend -> {provider} ({api_model} @ {base_url})")
+                log.info("Switched backend -> %s (%s @ %s), testing connection...", provider, api_model, base_url)
+                self._start_api_probe(provider, api_model, resume_live=was_live)
+
+        self._persist_prefs()
 
         if self.tray_icon:
             self.tray_icon.update_menu()
+
+    def _reload_config(self):
+        """Hot-reloads config.json and .env without restarting ScreenHelper."""
+        log.info("Reloading config.json and .env...")
+        self.config = load_config(ROOT_DIR)
+        self._switch_backend(self.provider, force_reload=True)
+
+    def _open_logs_folder(self):
+        log_dir = ROOT_DIR / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.startfile(str(log_dir))
+        except Exception as e:
+            log.warning("Could not open logs folder: %s", e)
+
+    def _open_config_file(self):
+        cfg_path = ROOT_DIR / "config.json"
+        try:
+            os.startfile(str(cfg_path))
+        except Exception as e:
+            log.warning("Could not open config.json: %s", e)
 
     def _cycle_mode(self):
         self._set_mode(self.mode.next_mode())
@@ -395,6 +533,7 @@ class ScreenHelperApp:
         self.translator.set_target_language(lang)
         self.hud.set_language(lang)
         self.direct_box.set_language(lang)
+        self._persist_prefs()
         if self._live_watch_rect is not None:
             self.pipeline.start_live_session()
             self._on_live_tick()
@@ -405,7 +544,7 @@ class ScreenHelperApp:
         self._stop_live_watch()
         self.pipeline.cancel_active()
         self.display.clear_all()
-        self.hud.set_status("Ready", "#7EE787")
+        self.hud.set_status("Ready", "#7EE787", "Cleared")
 
     def _toggle_hud(self):
         if self.hud.isVisible():
@@ -417,10 +556,10 @@ class ScreenHelperApp:
 
     def _setup_tray(self):
         menu = Menu(
-            item("ScreenHelper (Snip-Only)", lambda: None, enabled=False),
+            item("ScreenHelper", lambda: None, enabled=False),
             Menu.SEPARATOR,
             item("Snip to Translate (Alt+Q)", lambda *_: self.signals.snip.emit()),
-            item("Realtime Subtitle Snip (Alt+W)", lambda *_: self.signals.live_snip.emit()),
+            item("Realtime Live Snip (Alt+W)", lambda *_: self.signals.live_snip.emit()),
             item("Clear Translation (Ctrl+Alt+C)", lambda *_: self.signals.clear.emit()),
             item("Show Mini HUD", lambda *_: self.signals.toggle_hud.emit(), checked=lambda _: self.hud.isVisible()),
             Menu.SEPARATOR,
@@ -444,17 +583,21 @@ class ScreenHelperApp:
             item("Target: Vietnamese (VI)", lambda *_: self.signals.set_lang.emit("vi"), checked=lambda _: self.target_lang == "vi"),
             item("Target: English (EN)", lambda *_: self.signals.set_lang.emit("en"), checked=lambda _: self.target_lang == "en"),
             Menu.SEPARATOR,
+            item("Reload Config & .env", lambda *_: self.signals.reload_cfg.emit()),
+            item("Open config.json", lambda *_: self.signals.open_cfg.emit()),
+            item("Open Logs Folder", lambda *_: self.signals.open_logs.emit()),
+            Menu.SEPARATOR,
             item("Exit (Ctrl+C)", lambda *_: self.signals.quit_app.emit()),
         )
         self.tray_icon = pystray.Icon(
-            "ScreenHelper", create_tray_icon_image(), "ScreenHelper (Snip-Only)", menu
+            "ScreenHelper", create_tray_icon_image(), "ScreenHelper", menu
         )
-        threading.Thread(target=self.tray_icon.run, daemon=True).start()
+        threading.Thread(target=self.tray_icon.run, daemon=True, name="tray").start()
 
     def quit(self):
         if not self.is_running:
             return
-        print("[App] Terminating ScreenHelper...")
+        log.info("Terminating ScreenHelper...")
         self.is_running = False
         self._stop_live_watch()
         self.pipeline.cancel_active()
@@ -471,6 +614,8 @@ class ScreenHelperApp:
             self.server_mgr.stop()
         self.translator.close()
         self.ocr.close()
+        _release_mutex(self._instance_mutex)
+        self._instance_mutex = None
         self.qt_app.quit()
 
     def run(self):
@@ -481,10 +626,15 @@ class ScreenHelperApp:
 
 
 if __name__ == "__main__":
-    # Windows consoles and redirected output may use a legacy code page.
-    # Keep Unicode status messages from aborting startup (pythonw has no streams).
     for stream in (sys.stdout, sys.stderr):
         if stream is not None and hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="backslashreplace")
-    app = ScreenHelperApp()
+
+    setup_logging(ROOT_DIR)
+    mutex = _acquire_single_instance_mutex()
+    if mutex is False:
+        log.warning("Another ScreenHelper instance is already running. Exiting.")
+        sys.exit(0)
+
+    app = ScreenHelperApp(instance_mutex=mutex)
     app.run()

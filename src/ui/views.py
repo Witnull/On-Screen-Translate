@@ -1,8 +1,9 @@
 import ctypes
+from dataclasses import dataclass
 import sys
 from typing import List, Optional, Tuple
-from PyQt6.QtCore import Qt, QRect, QPoint, QTimer, pyqtSignal
-from PyQt6.QtGui import QPainter, QColor, QFont, QPen, QBrush, QCursor
+from PyQt6.QtCore import Qt, QRect, QPoint, QPointF, QTimer, pyqtSignal
+from PyQt6.QtGui import QPainter, QPainterPath, QColor, QFont, QPen, QBrush, QCursor
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QTextEdit, QApplication,
@@ -17,35 +18,53 @@ from ui.theme import (
 _WDA_EXCLUDEFROMCAPTURE = 0x00000011
 
 
-def _place_beside_rect(anchor: QRect, win_w: int, win_h: int) -> Tuple[int, int, str]:
-    """
-    Computes glitch-free placement beside `anchor` (right -> left -> below -> above),
-    clamped strictly inside the anchor's screen availableGeometry.
-    """
-    screen = QApplication.screenAt(anchor.center()) or QApplication.primaryScreen()
-    bounds = screen.availableGeometry()
-    gap = 12
+@dataclass
+class _CapsuleItem:
+    bg_rect: QRect
+    text_rect: QRect
+    font: QFont
+    text: str
+    is_pending: bool
+    flags: int
+    source_rect: Optional[QRect] = None
+    line_start: Optional[QPoint] = None
+    line_end: Optional[QPoint] = None
 
-    if anchor.right() + gap + win_w <= bounds.right() - 6:
-        x, y, side = anchor.right() + gap, anchor.top(), "←"
-    elif anchor.left() - gap - win_w >= bounds.left() + 6:
-        x, y, side = anchor.left() - gap - win_w, anchor.top(), "→"
-    elif anchor.bottom() + gap + win_h <= bounds.bottom() - 6:
-        x, y, side = anchor.left(), anchor.bottom() + gap, "↑"
-    else:
-        x, y, side = anchor.left(), anchor.top() - gap - win_h, "↓"
 
-    x = max(bounds.left() + 6, min(x, bounds.right() - win_w - 6))
-    y = max(bounds.top() + 6, min(y, bounds.bottom() - win_h - 6))
-    return x, y, side
+def _resolve_vertical_overlaps(
+    items: List[_CapsuleItem], max_bottom: int, gap: int = 2
+) -> None:
+    """
+    Nudges vertically colliding capsules downward so translations don't stack
+    on top of each other. Operates in-place in top-to-bottom order.
+    """
+    order = sorted(range(len(items)), key=lambda i: (items[i].bg_rect.y(), items[i].bg_rect.x()))
+    placed: List[int] = []
+    for idx in order:
+        cur = items[idx].bg_rect
+        for prev_idx in placed:
+            prev = items[prev_idx].bg_rect
+            # Only resolve if they overlap horizontally
+            if min(cur.right(), prev.right()) - max(cur.left(), prev.left()) > 0:
+                min_top = prev.bottom() + gap
+                if cur.top() < min_top:
+                    dy = min_top - cur.top()
+                    if cur.bottom() + dy > max_bottom:
+                        dy = max(0, max_bottom - cur.bottom())
+                    if dy > 0:
+                        items[idx].bg_rect.translate(0, dy)
+                        items[idx].text_rect.translate(0, dy)
+                        cur = items[idx].bg_rect
+        placed.append(idx)
 
 
 class OverlayView(QWidget):
     """
     Native Qt6 click-through virtual-desktop overlay.
-    - Renders auto-fitted translated capsules at exact global logical coordinates
-      with hover-to-bring-to-front support.
-    - Or draws a clean dashed target frame around `snip_rect` in Pointer mode.
+    - Overlay mode: renders compact, uniform-font translated capsules on top of
+      each detected text block with automatic overlap reduction.
+    - Point mode: keeps original text unobstructed and places each block's
+      translated capsule to the side with a pointer line to the exact original block.
     """
 
     def __init__(self, config: dict):
@@ -62,8 +81,8 @@ class OverlayView(QWidget):
 
         self._fitter = FontFitter(
             family=cfg.get("font_family", "Segoe UI"),
-            max_size=cfg.get("font_size", 13),
-            min_size=8,
+            max_size=min(13, int(cfg.get("font_size", 12))),
+            min_size=9,
         )
         bg = cfg.get("bg_color", [18, 22, 30, 228])
         fg = cfg.get("text_color", [255, 255, 255, 255])
@@ -75,14 +94,24 @@ class OverlayView(QWidget):
         self._hover_border_pen = QPen(BORDER_HOVER, 1.5)
         self._text_pen = QPen(QColor(*fg))
         self._pending_pen = QPen(TEXT_PENDING)
-        self._highlight_pen = QPen(BORDER_ACCENT, 2, Qt.PenStyle.DashLine)
-        self._highlight_brush = QBrush(ACCENT_FILL)
-        self._live_zone_pen = QPen(QColor(95, 225, 140, 145), 1, Qt.PenStyle.DashLine)
-        self._radius = cfg.get("border_radius", 6)
-        self._pad = cfg.get("padding", 4)
+        self._source_pen = QPen(QColor(78, 138, 248, 135), 1, Qt.PenStyle.DashLine)
+        self._source_hover_pen = QPen(BORDER_HOVER, 1.5)
+        self._source_fill = QBrush(QColor(78, 138, 248, 18))
+        self._connector_pen = QPen(QColor(95, 155, 255, 175), 1.3)
+        self._connector_hover_pen = QPen(BORDER_HOVER, 2.0)
+        self._dot_brush = QBrush(QColor(110, 175, 255, 235))
+        self._live_zone_pens = {
+            "watching": QPen(QColor(95, 225, 140, 145), 1, Qt.PenStyle.DashLine),
+            "translating": QPen(QColor(242, 204, 96, 185), 1.5, Qt.PenStyle.DashLine),
+            "error": QPen(QColor(255, 107, 107, 195), 1.5, Qt.PenStyle.DashLine),
+        }
+        self._live_zone_pen = self._live_zone_pens["watching"]
+        self._radius = max(2, min(int(cfg.get("border_radius", 3)), 4))
+        raw_pad = int(cfg.get("padding", 2))
+        self._h_pad = max(1, min(raw_pad, 2))
+        self._v_pad = max(0, min(raw_pad // 2, 1))
 
-        self._capsules: List[Tuple[QRect, QRect, QFont, str, bool, int]] = []
-        self._highlight_rect: Optional[QRect] = None
+        self._capsules: List[_CapsuleItem] = []
         self._live_zone_rect: Optional[QRect] = None
         self._hovered_idx: int = -1
         self._capture_excluded = False
@@ -93,7 +122,6 @@ class OverlayView(QWidget):
 
     def showEvent(self, event):
         super().showEvent(event)
-        # Hide overlay from OS screen capture so Live Watch captures pure underlying manga/video!
         if sys.platform == "win32" and not self._capture_excluded:
             try:
                 ok = ctypes.windll.user32.SetWindowDisplayAffinity(
@@ -109,9 +137,17 @@ class OverlayView(QWidget):
         self._live_zone_rect = (
             global_rect.translated(-self.x(), -self.y()) if global_rect is not None else None
         )
+        self._live_zone_pen = self._live_zone_pens["watching"]
         if self._live_zone_rect is not None and not self.isVisible():
             self.show()
         self.update()
+
+    def set_live_state(self, state: str):
+        pen = self._live_zone_pens.get(state, self._live_zone_pens["watching"])
+        if pen is not self._live_zone_pen:
+            self._live_zone_pen = pen
+            if self._live_zone_rect is not None:
+                self.update()
 
     def clear_bubbles_only(self):
         """Clears translated capsules while keeping the Live watch-zone border visible."""
@@ -132,7 +168,10 @@ class OverlayView(QWidget):
         local_pt = self.mapFromGlobal(QCursor.pos())
         found = -1
         for idx in range(len(self._capsules) - 1, -1, -1):
-            if self._capsules[idx][0].contains(local_pt):
+            cap = self._capsules[idx]
+            if cap.bg_rect.contains(local_pt) or (
+                cap.source_rect is not None and cap.source_rect.contains(local_pt)
+            ):
                 found = idx
                 break
         if found != self._hovered_idx:
@@ -140,81 +179,223 @@ class OverlayView(QWidget):
             self.update()
 
     def render_bubbles(self, result: SnipResult):
+        """Overlay mode: compact, consistent-font capsules placed over each block."""
         self._sync_geometry()
-        self._highlight_rect = None
         self._hovered_idx = -1
         ox, oy = self.x(), self.y()
         vw, vh = self.width(), self.height()
-        pad = self._pad
+        h_pad, v_pad = self._h_pad, self._v_pad
 
-        compiled: List[Tuple[QRect, QRect, QFont, str, bool, int]] = []
+        uniform_size = self._fitter.pick_uniform_size(
+            [b.screen_rect.height() for b in result.bubbles]
+        )
+
+        compiled: List[_CapsuleItem] = []
         for b in result.bubbles:
             text = b.translated or "..."
             is_pending = not b.done and not b.translated
             sr = b.screen_rect.translated(-ox, -oy)
 
-            is_row_item = sr.height() <= 34
-            max_w = min(480, max(260, vw - sr.x() - 12))
-            font, box_w, box_h = self._fitter.fit(
-                text, sr.width(), sr.height(), max_w=max_w, pad=pad, prefer_wide=is_row_item
+            is_row_item = sr.height() <= 32
+            max_w = max(44, vw - sr.x() - 6)
+            font, box_w, box_h = self._fitter.fit_consistent(
+                text,
+                sr.width(),
+                sr.height(),
+                font_size=uniform_size,
+                max_w=max_w,
+                h_pad=h_pad,
+                v_pad=v_pad,
+                prefer_wide=is_row_item,
+                match_box_width=True,
             )
 
-            if is_row_item:
-                bx = max(4, min(sr.x() - 2, vw - box_w - 4))
-                cy = sr.y() + sr.height() // 2
-                by = max(4, min(cy - box_h // 2, vh - box_h - 4))
-                flags = self._fitter.list_flags
-            else:
-                cx = sr.x() + sr.width() // 2
-                cy = sr.y() + sr.height() // 2
-                bx = max(4, min(cx - box_w // 2, vw - box_w - 4))
-                by = max(4, min(cy - box_h // 2, vh - box_h - 4))
-                flags = self._fitter.flags
+            bx = max(4, min(sr.x(), vw - box_w - 4))
+            cy = sr.y() + sr.height() // 2
+            by = max(4, min(cy - box_h // 2, vh - box_h - 4))
+            flags = self._fitter.list_flags if is_row_item else self._fitter.flags
 
             bg_rect = QRect(bx, by, box_w, box_h)
-            text_rect = QRect(bx + pad, by + 2, max(1, box_w - pad * 2), max(1, box_h - 4))
-            compiled.append((bg_rect, text_rect, font, text, is_pending, flags))
+            text_rect = QRect(
+                bx + h_pad,
+                by + v_pad,
+                max(1, box_w - h_pad * 2),
+                max(1, box_h - v_pad * 2),
+            )
+            compiled.append(_CapsuleItem(bg_rect, text_rect, font, text, is_pending, flags))
 
+        if len(compiled) > 1:
+            _resolve_vertical_overlaps(compiled, max_bottom=vh - 4, gap=1)
+
+        self._apply_capsules(compiled)
+
+    def render_pointers(self, result: SnipResult):
+        """
+        Point mode: keeps original text visible, frames each exact block,
+        and places each block's translated capsule to the side with a pointer line.
+        No repeated original text.
+        """
+        self._sync_geometry()
+        self._hovered_idx = -1
+        ox, oy = self.x(), self.y()
+        vw, vh = self.width(), self.height()
+        h_pad, v_pad = self._h_pad, self._v_pad
+
+        screen = QApplication.screenAt(result.snip_rect.center()) or QApplication.primaryScreen()
+        bounds = screen.availableGeometry().translated(-ox, -oy)
+        snip_local = result.snip_rect.translated(-ox, -oy)
+
+        gap = 18
+        right_space = bounds.right() - snip_local.right() - gap - 8
+        left_space = snip_local.left() - bounds.left() - gap - 8
+
+        # Choose side with comfortable room for callout column; fallback to per-block side
+        if right_space >= 170 or (right_space >= 120 and right_space >= left_space):
+            side = "right"
+            col_max_w = min(360, max(160, right_space))
+        elif left_space >= 120:
+            side = "left"
+            col_max_w = min(360, max(160, left_space))
+        else:
+            side = "auto"
+            col_max_w = min(320, max(160, bounds.width() // 3))
+
+        uniform_size = self._fitter.pick_uniform_size(
+            [b.screen_rect.height() for b in result.bubbles]
+        )
+
+        # Sort bubbles top-to-bottom so side callouts stack naturally without crossing lines
+        ordered_bubbles = sorted(
+            result.bubbles, key=lambda b: (b.screen_rect.center().y(), b.screen_rect.x())
+        )
+
+        compiled: List[_CapsuleItem] = []
+        for b in ordered_bubbles:
+            text = b.translated or "..."
+            is_pending = not b.done and not b.translated
+            sr = b.screen_rect.translated(-ox, -oy)
+
+            font, box_w, box_h = self._fitter.fit_consistent(
+                text,
+                min(sr.width(), col_max_w),
+                sr.height(),
+                font_size=uniform_size,
+                max_w=col_max_w,
+                h_pad=h_pad,
+                v_pad=v_pad,
+                prefer_wide=True,
+            )
+            box_w = min(box_w, col_max_w)
+
+            if side == "right":
+                bx = min(bounds.right() - box_w - 6, snip_local.right() + gap)
+                place_right = True
+            elif side == "left":
+                bx = max(bounds.left() + 6, snip_local.left() - gap - box_w)
+                place_right = False
+            else:
+                # Full-width snip fallback: place beside each individual block
+                if sr.right() + gap + box_w <= bounds.right() - 6:
+                    bx = sr.right() + gap
+                    place_right = True
+                elif sr.left() - gap - box_w >= bounds.left() + 6:
+                    bx = sr.left() - gap - box_w
+                    place_right = False
+                else:
+                    bx = max(bounds.left() + 6, min(sr.x(), bounds.right() - box_w - 6))
+                    place_right = True
+
+            cy = sr.y() + sr.height() // 2
+            by = max(bounds.top() + 6, min(cy - box_h // 2, bounds.bottom() - box_h - 6))
+
+            bg_rect = QRect(bx, by, box_w, box_h)
+            text_rect = QRect(
+                bx + h_pad,
+                by + v_pad,
+                max(1, box_w - h_pad * 2),
+                max(1, box_h - v_pad * 2),
+            )
+            compiled.append(
+                _CapsuleItem(
+                    bg_rect=bg_rect,
+                    text_rect=text_rect,
+                    font=font,
+                    text=text,
+                    is_pending=is_pending,
+                    flags=self._fitter.list_flags,
+                    source_rect=sr,
+                    line_start=QPoint(sr.right() if place_right else sr.left(), sr.center().y()),
+                    line_end=QPoint(bg_rect.left() if place_right else bg_rect.right(), bg_rect.center().y()),
+                )
+            )
+
+        if len(compiled) > 1:
+            _resolve_vertical_overlaps(compiled, max_bottom=bounds.bottom() - 6, gap=4)
+            # Recompute connector endpoints after vertical nudge so lines stay pinned cleanly
+            for cap in compiled:
+                if cap.source_rect is not None:
+                    place_right = cap.bg_rect.center().x() >= cap.source_rect.center().x()
+                    cap.line_start = QPoint(
+                        cap.source_rect.right() if place_right else cap.source_rect.left(),
+                        cap.source_rect.center().y(),
+                    )
+                    cap.line_end = QPoint(
+                        cap.bg_rect.left() if place_right else cap.bg_rect.right(),
+                        cap.bg_rect.center().y(),
+                    )
+
+        self._apply_capsules(compiled)
+
+    def _apply_capsules(self, compiled: List[_CapsuleItem]):
         self._capsules = compiled
         if not self.isVisible():
             self.show()
-        if len(compiled) > 1 and not self._hover_timer.isActive():
+        if len(compiled) >= 1 and not self._hover_timer.isActive():
             self._hover_timer.start()
-        elif len(compiled) <= 1 and self._hover_timer.isActive():
+        elif not compiled and self._hover_timer.isActive():
             self._hover_timer.stop()
-        self.update()
-
-    def render_highlight(self, global_rect: QRect):
-        self._sync_geometry()
-        self._capsules = []
-        self._hovered_idx = -1
-        self._hover_timer.stop()
-        self._highlight_rect = global_rect.translated(-self.x(), -self.y())
-        if not self.isVisible():
-            self.show()
         self.update()
 
     def clear_view(self):
         self._capsules = []
-        self._highlight_rect = None
         self._live_zone_rect = None
         self._hovered_idx = -1
         self._hover_timer.stop()
         if self.isVisible():
             self.hide()
 
-    def _draw_capsule(self, painter: QPainter, item, hovered: bool):
-        bg_rect, text_rect, font, text, is_pending, flags = item
+    def _draw_pointer_link(self, painter: QPainter, item: _CapsuleItem, hovered: bool):
+        if item.source_rect is not None:
+            painter.setPen(self._source_hover_pen if hovered else self._source_pen)
+            painter.setBrush(self._source_fill)
+            painter.drawRoundedRect(item.source_rect.adjusted(-1, -1, 1, 1), 3, 3)
+
+        if item.line_start is not None and item.line_end is not None:
+            p1 = QPointF(item.line_start)
+            p2 = QPointF(item.line_end)
+            mid_x = (p1.x() + p2.x()) / 2.0
+            path = QPainterPath(p1)
+            path.cubicTo(QPointF(mid_x, p1.y()), QPointF(mid_x, p2.y()), p2)
+            painter.setPen(self._connector_hover_pen if hovered else self._connector_pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPath(path)
+
+            # Anchor dot on the exact original block edge
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(self._dot_brush)
+            painter.drawEllipse(p1, 2.5 if not hovered else 3.2, 2.5 if not hovered else 3.2)
+
+    def _draw_capsule(self, painter: QPainter, item: _CapsuleItem, hovered: bool):
         painter.setPen(self._hover_border_pen if hovered else self._border_pen)
         painter.setBrush(self._hover_bg_brush if hovered else self._bg_brush)
-        painter.drawRoundedRect(bg_rect, self._radius, self._radius)
+        painter.drawRoundedRect(item.bg_rect, self._radius, self._radius)
 
-        painter.setFont(font)
-        painter.setPen(self._pending_pen if is_pending else self._text_pen)
-        painter.drawText(text_rect, flags, text)
+        painter.setFont(item.font)
+        painter.setPen(self._pending_pen if item.is_pending else self._text_pen)
+        painter.drawText(item.text_rect, item.flags, item.text)
 
     def paintEvent(self, event):
-        if not self._capsules and self._highlight_rect is None and self._live_zone_rect is None:
+        if not self._capsules and self._live_zone_rect is None:
             return
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
@@ -225,168 +406,26 @@ class OverlayView(QWidget):
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRoundedRect(self._live_zone_rect.adjusted(-2, -2, 2, 2), 4, 4)
 
-        if self._highlight_rect is not None:
-            painter.setPen(self._highlight_pen)
-            painter.setBrush(self._highlight_brush)
-            painter.drawRoundedRect(self._highlight_rect, 6, 6)
-
         hovered = self._hovered_idx
+
+        # Pass 1: Non-hovered pointer frames & connector lines underneath capsules
+        for idx, item in enumerate(self._capsules):
+            if idx != hovered and item.source_rect is not None:
+                self._draw_pointer_link(painter, item, hovered=False)
+
+        # Pass 2: Non-hovered capsules
         for idx, item in enumerate(self._capsules):
             if idx != hovered:
                 self._draw_capsule(painter, item, hovered=False)
 
+        # Pass 3: Hovered item + its link drawn cleanly on top
         if 0 <= hovered < len(self._capsules):
-            self._draw_capsule(painter, self._capsules[hovered], hovered=True)
+            item = self._capsules[hovered]
+            if item.source_rect is not None:
+                self._draw_pointer_link(painter, item, hovered=True)
+            self._draw_capsule(painter, item, hovered=True)
 
         painter.end()
-
-
-class PointerView(QWidget):
-    """Draggable floating reading card pointing to the highlighted snipped target."""
-
-    closed_by_user = None
-
-    def __init__(self):
-        super().__init__()
-        self._drag_pos: QPoint | None = None
-        self._last_req_id: int = -1
-        self._arrow: str = "←"
-
-        self.setWindowFlags(
-            Qt.WindowType.FramelessWindowHint
-            | Qt.WindowType.WindowStaysOnTopHint
-            | Qt.WindowType.Tool
-        )
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-
-        self.card = QWidget(self)
-        self.card.setObjectName("ptrCard")
-        self.card.setStyleSheet("""
-            QWidget#ptrCard {
-                background-color: rgba(20, 24, 34, 248);
-                border: 1px solid rgba(78, 138, 248, 195);
-                border-radius: 10px;
-            }
-            QLabel {
-                color: #A8C0E8;
-                font-family: 'Segoe UI';
-                font-size: 11px;
-                font-weight: bold;
-            }
-            QTextEdit {
-                background: transparent;
-                border: none;
-                color: #F6F9FF;
-                font-family: 'Segoe UI';
-                font-size: 14px;
-            }
-            QPushButton {
-                background-color: rgba(52, 82, 148, 200);
-                color: white;
-                border: none;
-                border-radius: 5px;
-                padding: 3px 8px;
-                font-size: 11px;
-            }
-            QPushButton:hover {
-                background-color: rgba(78, 125, 220, 240);
-            }
-            QPushButton#closeBtn {
-                background: transparent;
-                color: #8899AA;
-                font-size: 13px;
-                font-weight: bold;
-            }
-            QPushButton#closeBtn:hover {
-                color: #FF6B6B;
-            }
-        """)
-
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.addWidget(self.card)
-
-        layout = QVBoxLayout(self.card)
-        layout.setContentsMargins(14, 10, 14, 12)
-        layout.setSpacing(6)
-
-        header = QHBoxLayout()
-        self.title_label = QLabel("← TRANSLATION")
-        header.addWidget(self.title_label)
-        header.addStretch()
-
-        self.copy_btn = QPushButton("Copy")
-        self.copy_btn.clicked.connect(self._copy_text)
-        header.addWidget(self.copy_btn)
-
-        close_btn = QPushButton("✕")
-        close_btn.setObjectName("closeBtn")
-        close_btn.clicked.connect(self._on_close)
-        header.addWidget(close_btn)
-        layout.addLayout(header)
-
-        self.orig_edit = QTextEdit()
-        self.orig_edit.setReadOnly(True)
-        self.orig_edit.setMaximumHeight(54)
-        self.orig_edit.setStyleSheet("color: #8E9BB0; font-size: 12px;")
-        layout.addWidget(self.orig_edit)
-
-        self.trans_edit = QTextEdit()
-        self.trans_edit.setReadOnly(True)
-        self.trans_edit.setMinimumHeight(80)
-        self.trans_edit.setMaximumHeight(240)
-        layout.addWidget(self.trans_edit)
-
-        self.resize(440, 250)
-
-    def render_result(self, result: SnipResult, reposition: bool = False):
-        lang = "VIETNAMESE" if result.target_lang == "vi" else "ENGLISH"
-
-        if reposition or self._last_req_id != result.req_id or not self.isVisible():
-            self._last_req_id = result.req_id
-            x, y, arrow = _place_beside_rect(result.snip_rect, self.width(), self.height())
-            self._arrow = arrow
-            self.orig_edit.setPlainText(result.all_original)
-            self.move(x, y)
-            self.show()
-            self.raise_()
-
-        self.title_label.setText(f"{self._arrow} TRANSLATION ({lang})")
-        self.trans_edit.setPlainText(result.all_translated or "Translating...")
-
-    def clear_view(self):
-        self._last_req_id = -1
-        if self.isVisible():
-            self.hide()
-
-    def _on_close(self):
-        self.hide()
-        if callable(self.closed_by_user):
-            self.closed_by_user()
-
-    def _copy_text(self):
-        text = self.trans_edit.toPlainText()
-        if text:
-            QApplication.clipboard().setText(text)
-            self.copy_btn.setText("Copied!")
-            QTimer.singleShot(1200, lambda: self.copy_btn.setText("Copy"))
-
-    def mousePressEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton:
-            self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
-
-    def mouseMoveEvent(self, event):
-        if self._drag_pos is not None and event.buttons() & Qt.MouseButton.LeftButton:
-            self.move(event.globalPosition().toPoint() - self._drag_pos)
-
-    def mouseReleaseEvent(self, event):
-        self._drag_pos = None
-
-    def keyPressEvent(self, event):
-        if event.key() == Qt.Key.Key_Escape:
-            self._on_close()
-        else:
-            super().keyPressEvent(event)
 
 
 class _SubmitTextEdit(QTextEdit):
@@ -487,7 +526,6 @@ class DirectTranslateDropdown(QWidget):
         layout.setContentsMargins(10, 9, 10, 10)
         layout.setSpacing(6)
 
-        # Input box
         self.input_edit = _SubmitTextEdit()
         self.input_edit.setObjectName("inputEdit")
         self.input_edit.setPlaceholderText("Type or paste text to translate… (Enter to translate, Shift+Enter newline)")
@@ -496,7 +534,6 @@ class DirectTranslateDropdown(QWidget):
         self.input_edit.escaped.connect(self._close)
         layout.addWidget(self.input_edit)
 
-        # Action row
         btn_row = QHBoxLayout()
         btn_row.setSpacing(6)
         self.lang_label = QLabel("→ VIETNAMESE")
@@ -518,7 +555,6 @@ class DirectTranslateDropdown(QWidget):
         btn_row.addWidget(self.translate_btn)
         layout.addLayout(btn_row)
 
-        # Output box
         self.output_edit = QTextEdit()
         self.output_edit.setObjectName("outputEdit")
         self.output_edit.setReadOnly(True)
@@ -577,7 +613,7 @@ class DirectTranslateDropdown(QWidget):
 
 class DisplayManager:
     """
-    Single unified controller for Overlay and Pointer views.
+    Single unified controller for Overlay and Point modes.
     Switching modes immediately re-renders the current SnipResult in the new mode
     without needing to re-snip.
     """
@@ -585,31 +621,24 @@ class DisplayManager:
     def __init__(self, config: dict, initial_mode: DisplayMode = DisplayMode.OVERLAY):
         self.mode = initial_mode
         self.overlay = OverlayView(config)
-        self.pointer = PointerView()
-        self.pointer.closed_by_user = self.overlay.clear_view
         self._last_result: Optional[SnipResult] = None
 
     def set_mode(self, mode: DisplayMode):
         if mode == self.mode:
             return
         self.mode = mode
-        self._hide_all()
         if self._last_result is not None:
             self.show_result(self._last_result, reposition=True)
+        else:
+            self.overlay.clear_view()
 
     def show_result(self, result: SnipResult, reposition: bool = False):
         self._last_result = result
         if self.mode == DisplayMode.OVERLAY:
-            self.pointer.clear_view()
             self.overlay.render_bubbles(result)
         else:
-            self.overlay.render_highlight(result.snip_rect)
-            self.pointer.render_result(result, reposition=reposition)
-
-    def _hide_all(self):
-        self.overlay.clear_view()
-        self.pointer.clear_view()
+            self.overlay.render_pointers(result)
 
     def clear_all(self):
         self._last_result = None
-        self._hide_all()
+        self.overlay.clear_view()

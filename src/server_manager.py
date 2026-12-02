@@ -2,12 +2,17 @@ import atexit
 import ctypes
 from ctypes import wintypes
 import os
+import socket
 import subprocess
 import threading
 import time
 from pathlib import Path
 from typing import List, Optional, Tuple
 import httpx
+
+from logger import get_logger
+
+log = get_logger("server")
 
 # Windows Job Object constants for guaranteed orphan-free child termination
 _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
@@ -130,7 +135,12 @@ class LlamaServerManager:
         self.spec_type = self.config.get("spec_type", "draft-mtp")
         self.spec_draft_n_max = int(self.config.get("spec_draft_n_max", 4))
 
-        self.threads = int(self.config.get("threads", 4))
+        raw_threads = self.config.get("threads", "auto")
+        if isinstance(raw_threads, int) or (isinstance(raw_threads, str) and raw_threads.isdigit()):
+            self.threads = max(1, int(raw_threads))
+        else:
+            # Optimal physical-core count for GPU-offloaded tokenization & sampling
+            self.threads = max(4, min(8, (os.cpu_count() or 8) // 2))
         self.kv_cache_type = self.config.get("kv_cache_type", "q8_0")
         self.cache_reuse = int(self.config.get("cache_reuse", 256))
         self.reasoning = str(self.config.get("reasoning", "off"))
@@ -146,6 +156,8 @@ class LlamaServerManager:
             self.use_draft,
             self.use_kv_quant,
             self.fit_margin_mb,
+            self.batch_size,
+            self.ubatch_size,
         ) = self._auto_scale_resources(configured_slots, configured_ctx, configured_ngl)
 
         self._lock = threading.Lock()
@@ -172,10 +184,12 @@ class LlamaServerManager:
 
     def _auto_scale_resources(
         self, configured_slots, configured_ctx: int, configured_ngl
-    ) -> Tuple[int, int, Optional[int], bool, bool, int]:
+    ) -> Tuple[int, int, Optional[int], bool, bool, int, int, int]:
         """
-        Auto-scales parallel_slots, ctx_size, gpu_layers (--fit on for 4GB GPUs like GTX 1650),
-        draft model, and KV cache quant based on actual free GPU VRAM.
+        Auto-tunes llama-server for optimal translation speed based on free GPU VRAM:
+        - Uses single-slot (-np 1) when draft-mtp speculative decoding is active so
+          MTP runs at peak tokens/sec with zero multi-slot contention and full KV reuse.
+        - Scales prompt prefill batch (-b/-ub), ctx_size, KV quantization, and --fit.
         """
         has_draft = bool(self.draft_model_path and self.draft_model_path.exists())
         # Prevent pairing a mismatched draft model (e.g. Gemma draft with Qwen model)
@@ -187,23 +201,24 @@ class LlamaServerManager:
                     has_draft = False
                     break
 
-        # If an existing llama-server is already running, read its exact slot count
-        try:
-            with httpx.Client(timeout=1.5, trust_env=False) as client:
-                props = client.get(f"{self.base_url}/props")
-                if props.status_code == 200:
-                    data = props.json()
-                    active_slots = max(1, int(data.get("total_slots", 4)))
-                    print(f"[LlamaServer] Attached to running server -> parallel_slots={active_slots}")
-                    return active_slots, configured_ctx, 99, has_draft, True, 0
-        except Exception:
-            pass
+        # Fast 150ms TCP probe first so we don't stall 2-3s on Windows when port is closed
+        if self._is_port_open(timeout=0.15):
+            try:
+                with httpx.Client(timeout=1.5, trust_env=False) as client:
+                    props = client.get(f"{self.base_url}/props")
+                    if props.status_code == 200:
+                        data = props.json()
+                        active_slots = max(1, int(data.get("total_slots", 1)))
+                        log.info("Attached to running server -> parallel_slots=%d", active_slots)
+                        return active_slots, configured_ctx, 99, has_draft, True, 0, 1024, 1024
+            except Exception:
+                pass
 
         vram = detect_gpu_vram_mb()
         if vram is None:
-            print("[LlamaServer] Auto-scale: no NVIDIA VRAM detected -> CPU mode (slots=1, ctx=2048)")
+            log.info("Auto-scale: no NVIDIA VRAM detected -> CPU mode (slots=1, ctx=2048)")
             self.threads = max(self.threads, min(8, (os.cpu_count() or 4)))
-            return 1, min(configured_ctx, 2048), 0, False, False, 0
+            return 1, min(configured_ctx, 2048), 0, False, False, 0, 512, 512
 
         total_mb, free_mb = vram
         model_mb = (
@@ -234,19 +249,23 @@ class LlamaServerManager:
         ):
             explicit_ngl = int(configured_ngl)
 
-        if headroom_mb >= 4500:
-            slots, ctx, ngl, use_draft, kv_q, margin = 6, max(configured_ctx, 6144), 99, has_draft, True, 0
-        elif headroom_mb >= 2000:
-            slots, ctx, ngl, use_draft, kv_q, margin = 4, min(max(configured_ctx, 4096), 4096), 99, has_draft, True, 0
+        # With single-shot JSON batching + draft-mtp, 1 slot maximizes MTP acceptance & KV cache reuse
+        optimal_slots = 1 if has_draft else 2
+
+        if headroom_mb >= 2000:
+            slots, ctx, ngl, use_draft, kv_q, margin = optimal_slots, max(configured_ctx, 4096), 99, has_draft, True, 0
+            b_sz, ub_sz = 2048, 1024
         elif headroom_mb >= 900:
-            slots, ctx, ngl, use_draft, kv_q, margin = 2, min(configured_ctx, 2048), 99, has_draft, True, 0
+            slots, ctx, ngl, use_draft, kv_q, margin = 1, min(max(configured_ctx, 2048), 4096), 99, has_draft, True, 0
+            b_sz, ub_sz = 1024, 1024
         elif headroom_mb >= 350:
             slots, ctx, ngl, use_draft, kv_q, margin = 1, min(configured_ctx, 2048), 99, False, True, 0
+            b_sz, ub_sz = 1024, 512
         else:
             # Low-VRAM GPU (e.g. GTX 1650 4GB with 4GB model):
             # Let llama.cpp --fit automatically offload the max layers that safely fit in VRAM
-            # while leaving 768 MiB for Windows DWM + DirectML OCR, and keep remaining layers in RAM!
             slots, ctx, ngl, use_draft, kv_q, margin = 1, min(configured_ctx, 1536), None, False, False, 768
+            b_sz, ub_sz = 512, 512
             self.threads = max(self.threads, min(8, max(4, (os.cpu_count() or 4) // 2)))
 
         if explicit_slots is not None:
@@ -255,11 +274,11 @@ class LlamaServerManager:
             ngl = explicit_ngl
 
         ngl_desc = f"fit(margin={margin}MiB)" if ngl is None else str(ngl)
-        print(
-            f"[LlamaServer] Auto-scale: GPU {free_mb}/{total_mb} MiB free, "
-            f"model {model_mb:.0f} MiB -> slots={slots}, ctx={ctx}, ngl={ngl_desc}, draft={use_draft}"
+        log.info(
+            "Auto-scale: GPU %d/%d MiB free, model %.0f MiB -> slots=%d, ctx=%d, ngl=%s, draft=%s, b=%d/%d, threads=%d",
+            free_mb, total_mb, model_mb, slots, ctx, ngl_desc, use_draft, b_sz, ub_sz, self.threads,
         )
-        return slots, ctx, ngl, use_draft, kv_q, margin
+        return slots, ctx, ngl, use_draft, kv_q, margin, b_sz, ub_sz
 
     def _build_cmd(self, cpu_fallback: bool = False) -> List[str]:
         if cpu_fallback:
@@ -281,15 +300,18 @@ class LlamaServerManager:
         cmd = [
             str(self.exe_path),
             "-m", str(self.model_path),
-            "-fa", "auto",
+            "-fa", "on",
+            "-b", str(self.batch_size),
+            "-ub", str(self.ubatch_size),
             "--reasoning", self.reasoning,
             "--cache-reuse", str(self.cache_reuse),
             "-np", str(self.parallel_slots),
-            "--kv-unified",
             "--port", str(self.port),
             "--host", self.host,
             "--threads", str(self.threads),
         ]
+        if self.parallel_slots > 1:
+            cmd.append("--kv-unified")
 
         if self.gpu_layers is None:
             # Automatic VRAM fitting (for 4GB GPUs like GTX 1650): omit -ngl and -c so --fit tunes them
@@ -321,7 +343,16 @@ class LlamaServerManager:
 
         return cmd
 
+    def _is_port_open(self, timeout: float = 0.15) -> bool:
+        try:
+            with socket.create_connection((self.host, int(self.port)), timeout=timeout):
+                return True
+        except OSError:
+            return False
+
     def is_server_running(self, client: httpx.Client | None = None) -> bool:
+        if not self._is_port_open(timeout=0.15):
+            return False
         try:
             if client is not None:
                 res = client.get(f"{self.base_url}/health")
@@ -336,7 +367,7 @@ class LlamaServerManager:
         with self._lock:
             if self._stopped:
                 return False, "stopped"
-            print(f"[LlamaServer] Launching: {' '.join(cmd)}")
+            log.info("Launching: %s", " ".join(cmd))
             creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
             self._job_handle = _create_kill_on_close_job()
             self.process = subprocess.Popen(
@@ -366,7 +397,7 @@ class LlamaServerManager:
             threading.Thread(target=_drain_stderr, args=(self.process.stderr,), daemon=True).start()
 
         start_time = time.perf_counter()
-        print(f"[LlamaServer] Waiting for server to initialize at {self.base_url}...")
+        log.info("Waiting for server to initialize at %s...", self.base_url)
         while time.perf_counter() - start_time < timeout_sec:
             if self._stopped:
                 self.stop()
@@ -378,7 +409,7 @@ class LlamaServerManager:
                 self._cleanup_process_only()
                 return False, f"exit code {code}\n{tail_msg}".strip()
             if self.is_server_running(client):
-                print(f"[LlamaServer] Model ready in {time.perf_counter() - start_time:.2f}s!")
+                log.info("Model ready in %.2fs!", time.perf_counter() - start_time)
                 return True, ""
             time.sleep(0.1)
 
@@ -388,7 +419,7 @@ class LlamaServerManager:
     def start(self, timeout_sec: int = 60) -> bool:
         with httpx.Client(timeout=2.0, trust_env=False) as client:
             if self.is_server_running(client):
-                print(f"[LlamaServer] Existing llama-server detected at {self.base_url}")
+                log.info("Existing llama-server detected at %s", self.base_url)
                 return True
 
             if not self.exe_path.exists():
@@ -400,7 +431,7 @@ class LlamaServerManager:
             if ok or self._stopped:
                 return ok
 
-            print(f"[LlamaServer Warning] GPU launch failed ({err}). Retrying in safe CPU fallback mode...")
+            log.warning("GPU launch failed (%s). Retrying in safe CPU fallback mode...", err)
             self.parallel_slots = 1
             ok_cpu, err_cpu = self._launch_and_wait(self._build_cmd(cpu_fallback=True), client, timeout_sec)
             if ok_cpu or self._stopped:
@@ -439,4 +470,4 @@ class LlamaServerManager:
         with self._lock:
             self._stopped = True
         self._cleanup_process_only()
-        print("[LlamaServer] Stopped.")
+        log.info("Stopped.")
