@@ -4,7 +4,6 @@
 ![Python: 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white)
 ![UI: PyQt6](https://img.shields.io/badge/UI-PyQt6-41CD52?style=flat-square&logo=qt&logoColor=white)
 ![OCR: RapidOCR](https://img.shields.io/badge/OCR-RapidOCR-5965E0?style=flat-square)
-![Inference: llama.cpp](https://img.shields.io/badge/inference-llama.cpp-232323?style=flat-square)
 
 Translate screen text into **any language** (English, Vietnamese, Japanese, Chinese, Korean, Spanish, French, German, and more) with OCR and local or API-based language models. Built for manga, PDFs, games, and text you can’t select.
 
@@ -30,7 +29,11 @@ Requires **Windows 10+** (Python 3.10+ will be auto-installed if missing).
 1. **Double-click [`setup.bat`](./setup.bat)** — it installs everything automatically, lets you choose an API provider (e.g. Gemini, OpenRouter, OpenAI) or Local GPU, pastes & tests your API key, and can create a Desktop shortcut.
 2. **Start ScreenHelper** using the Desktop shortcut, [`run_background.vbs`](./run_background.vbs) (silent), or [`run.bat`](./run.bat) (console), then press **Alt + Q** to translate any region on screen.
 
-> **Using Local GPU?** Place `llama-server.exe` in `exe\llama-windows-x64-cuda12.4\` and your `.gguf` model in `model\` — `setup.bat` will detect it automatically.
+> **Using Local GPU?** Place `llama-server.exe` in `exe\llama-windows-x64-cuda12.4\` and your `.gguf` model in `model\` — `setup.bat` will detect it automatically. View and build it yourself [llama.cpp](https://github.com/ggml-org/llama.cpp) or you can use my prebuilt [here](https://github.com/Witnull/llama.cpp/actions/workflows/build-llama.yml) (p/s: it compatible with CUDA 12.x)
+
+## Tested Spec
+
+With 6GB vram (gemma4-mtp) nmax 4: in 0.5-3s depend - for manga ~1s
 
 ## Controls
 
