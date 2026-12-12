@@ -30,6 +30,19 @@ _JSON_PAIR_RE = re.compile(r'"(\d+)"\s*:\s*"((?:\\.|[^"\\])*)"')
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 _UNCLOSED_THINK_RE = re.compile(r"<think>.*$", re.DOTALL | re.IGNORECASE)
 _CODE_FENCE_RE = re.compile(r"```(?:json|text)?\s*(.*?)```", re.DOTALL | re.IGNORECASE)
+_PROMPT_LEAK_LINE_RE = re.compile(
+    r"^(?:"
+    r"translate the following.*|"
+    r"please translate the following.*|"
+    r"you are a (?:professional|skilled|native).*translator.*|"
+    r"dịch đoạn(?: văn)? sau.*|"
+    r"vui lòng dịch đoạn(?: văn)? sau.*|"
+    r"bạn là một (?:dịch giả|biên dịch).*|"
+    r"将以下文本翻译.*|"
+    r"参考上面的信息.*"
+    r")$",
+    re.IGNORECASE,
+)
 
 
 @dataclass
@@ -427,8 +440,9 @@ class LLMTranslator:
                 "messages": [
                     {"role": "user", "content": self._build_hymt_prompt(user_content, target, context)},
                 ],
-                "temperature": self.temperature,
-                "top_p": 0.7,
+                # Cap HY-MT1.5 at 0.7 (above 0.7, 1.8B models start echoing/leaking instructions)
+                "temperature": min(self.temperature, 0.7),
+                "top_p": 0.65,
                 "top_k": 20,
                 "repeat_penalty": 1.05,
                 "max_tokens": max_tokens,
@@ -955,6 +969,12 @@ class LLMTranslator:
     @staticmethod
     def _clean_output(raw: str, original: str) -> str:
         out = _strip_reasoning(raw)
+        if not out:
+            return ""
+        # Strip any leaked instruction/prompt lines echoed by small MT models
+        lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+        filtered = [ln for ln in lines if not _PROMPT_LEAK_LINE_RE.match(ln)]
+        out = "\n".join(filtered).strip() if filtered else out
         if len(out) >= 2 and out[0] == out[-1] and out[0] in ('"', "'", "“", "”"):
             if not (original.startswith(out[0]) and original.endswith(out[-1])):
                 out = out[1:-1].strip()

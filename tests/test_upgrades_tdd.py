@@ -357,6 +357,37 @@ class TestSpecDecodingAndSettingsTDD(unittest.TestCase):
         non_nv = select_prebuilt_assets(fake_assets, has_nvidia=False)
         self.assertEqual([n for n, _ in non_nv], ["llama-b5000-bin-win-vulkan-x64.zip"])
 
+    def test_draft_compatibility_rejects_unrelated_models_and_strips_prompt_leak(self):
+        from server_manager import LlamaServerManager
+        from translator import LLMTranslator
+
+        # Unrelated 35B model must NEVER match 1.8B HY-MT model
+        self.assertFalse(
+            LlamaServerManager._is_draft_compatible(
+                "HY-MT1.5-1.8B.i1-Q4_K_M.gguf",
+                "Cyber-Tiel-Coder-35B-A3B-MTP-UD-Q4_K_XL .gguf",
+            )
+        )
+        # Same family Gemma-4 draft matches Gemma-4 main
+        self.assertTrue(
+            LlamaServerManager._is_draft_compatible(
+                "Gemma-4-E4B-Uncensored-Q4_K_M.gguf",
+                "mtp-gemma-4-E4B-it-Q8_0.gguf",
+            )
+        )
+        # Prompt leak stripping
+        leaked = "Dịch đoạn văn sau sang tiếng Việt, không cần giải thích thêm.\nXin chào"
+        self.assertEqual(LLMTranslator._clean_output(leaked, "Hello"), "Xin chào")
+        # HY-MT temperature capped at 0.7 even if user sets 1.0
+        tr = LLMTranslator(
+            base_url="http://127.0.0.1:8080",
+            provider="local",
+            model="HY-MT1.5-1.8B.i1-Q4_K_M.gguf",
+            temperature=1.0,
+        )
+        self.assertLessEqual(tr._make_payload("vi", "Hello", 64, False)["temperature"], 0.7)
+        tr.close()
+
 
 if __name__ == "__main__":
     unittest.main()

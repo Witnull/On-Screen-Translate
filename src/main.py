@@ -165,6 +165,8 @@ class ScreenHelperApp:
 
         # 2. Qt Application & Unified UI
         self.qt_app = QApplication(sys.argv)
+        # Prevent closing SettingsDialog (a non-Tool dialog) from quitting the tray/HUD app!
+        self.qt_app.setQuitOnLastWindowClosed(False)
         self.signals = AppSignals()
 
         self.display = DisplayManager(self.config, initial_mode=self.mode)

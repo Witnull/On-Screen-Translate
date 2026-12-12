@@ -197,17 +197,37 @@ class LlamaServerManager:
             return False
 
     @staticmethod
-    def _is_draft_compatible(model_name: str, draft_name: str) -> bool:
+    def _is_draft_compatible(
+        model_name: str,
+        draft_name: str,
+        model_path: Optional[Path] = None,
+        draft_path: Optional[Path] = None,
+    ) -> bool:
         m_name = model_name.lower()
         d_name = draft_name.lower()
         if m_name == d_name:
             return False
-        if "translategemma" in m_name:
+        if "translategemma" in m_name or "hy-mt" in m_name or "hymt" in m_name:
             return False
-        for token in ("gemma-4", "gemma4", "gemma-3", "gemma3", "gemma", "qwen", "llama", "mistral", "nanbeige"):
-            if (token in d_name) != (token in m_name):
+
+        # A draft model must be strictly smaller than the main model (never pair a 35B model as draft for a 1.8B model!)
+        if model_path and draft_path and model_path.exists() and draft_path.exists():
+            try:
+                if draft_path.stat().st_size >= model_path.stat().st_size * 0.65:
+                    return False
+            except OSError:
+                pass
+
+        # Must match at least one explicit shared architecture family token
+        matched_family = False
+        for token in ("gemma-4", "gemma4", "gemma-3", "gemma3", "qwen3.5", "qwen3", "qwen2.5", "qwen", "llama", "mistral", "nanbeige"):
+            in_m = token in m_name
+            in_d = token in d_name
+            if in_m != in_d:
                 return False
-        return True
+            if in_m and in_d:
+                matched_family = True
+        return matched_family
 
     def _resolve_draft_path(self, draft_rel: str) -> Optional[Path]:
         """
@@ -219,7 +239,9 @@ class LlamaServerManager:
             return None
         if draft_rel:
             cand = (self.root_dir / draft_rel).resolve()
-            if cand.exists() and self._is_draft_compatible(self.model_path.name, cand.name):
+            if cand.exists() and self._is_draft_compatible(
+                self.model_path.name, cand.name, self.model_path, cand
+            ):
                 return cand
 
         # Auto-discover compatible MTP / DFlash draft model beside the selected model
@@ -241,7 +263,9 @@ class LlamaServerManager:
             for pattern in ("*mtp*.gguf", "*dflash*.gguf", "*/*mtp*.gguf", "*/*dflash*.gguf"):
                 try:
                     for cand in d.glob(pattern):
-                        if cand.is_file() and self._is_draft_compatible(self.model_path.name, cand.name):
+                        if cand.is_file() and self._is_draft_compatible(
+                            self.model_path.name, cand.name, self.model_path, cand
+                        ):
                             log.info("Auto-discovered compatible draft model: %s", cand)
                             return cand.resolve()
                 except Exception:
@@ -274,7 +298,9 @@ class LlamaServerManager:
         has_draft = bool(
             self.draft_model_path
             and self.draft_model_path.exists()
-            and self._is_draft_compatible(self.model_path.name, self.draft_model_path.name)
+            and self._is_draft_compatible(
+                self.model_path.name, self.draft_model_path.name, self.model_path, self.draft_model_path
+            )
         )
         if self.spec_type == "none":
             has_draft = False
