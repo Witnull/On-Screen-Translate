@@ -73,9 +73,10 @@ if errorlevel 1 (
 )
 echo       Packages installed!
 
-REM 4. Check GPU / DirectML OCR support
-echo [4/5] Checking hardware...
+REM 4. Check GPU / DirectML OCR support & pre-cache PP-OCRv5 models
+echo [4/5] Checking hardware and preparing PP-OCRv5 OCR models...
 call "venv\Scripts\python.exe" -c "import onnxruntime as ort; print('      OCR Acceleration:', ', '.join(ort.get_available_providers()))" 2>nul
+call "venv\Scripts\python.exe" -c "import sys; sys.path.insert(0, 'src'); from ocr_engine import OCREngine; o = OCREngine(); print('      OCR Engine:', o.ocr_version); o.close()" 2>nul
 where nvidia-smi >nul 2>&1
 if %errorlevel%==0 (
     for /f "usebackq tokens=*" %%g in (`nvidia-smi "--query-gpu=name,memory.total" "--format=csv,noheader" 2^>nul`) do (
@@ -85,7 +86,7 @@ if %errorlevel%==0 (
     echo       GPU: No NVIDIA GPU detected (API mode is recommended for fastest speed).
 )
 
-REM 5. Interactive configuration wizard (API key / Local GPU / Language / Shortcut)
+REM 5. Interactive configuration wizard (API key / Local GPU + llama.cpp / Language / Shortcut)
 echo [5/5] Starting quick configuration...
 call "venv\Scripts\python.exe" scripts\setup_wizard.py
 
@@ -97,8 +98,9 @@ echo   Controls:
 echo     Alt + Q       : Snip region to translate
 echo     Alt + W       : Live watch region (subtitles/manga)
 echo     Ctrl + Alt + M: Switch Overlay / Point mode
-echo     Ctrl + Alt + L: Switch Vietnamese / English
+echo     Ctrl + Alt + L: Cycle target language
 echo     Ctrl + Alt + C: Clear translations
+echo     HUD Settings  : Configure API keys, models, speed ^& overlay
 echo ==================================================
 echo.
 set "LAUNCH=Y"
