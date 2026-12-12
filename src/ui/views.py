@@ -1,7 +1,7 @@
 import ctypes
 from dataclasses import dataclass
 import sys
-from typing import List, Optional, Tuple
+from typing import List, Optional
 from PyQt6.QtCore import Qt, QRect, QPoint, QPointF, QTimer, pyqtSignal
 from PyQt6.QtGui import QPainter, QPainterPath, QColor, QFont, QPen, QBrush, QCursor
 from PyQt6.QtWidgets import (
@@ -9,10 +9,11 @@ from PyQt6.QtWidgets import (
     QTextEdit, QApplication,
 )
 
+from languages import get_language_name
 from models import DisplayMode, SnipResult
 from ui.theme import (
-    BG_BUBBLE_HOVER, BORDER_ACCENT, BORDER_HOVER,
-    TEXT_PENDING, ACCENT_FILL, FontFitter,
+    BG_BUBBLE_HOVER, BORDER_HOVER,
+    TEXT_PENDING, FontFitter,
 )
 
 _WDA_EXCLUDEFROMCAPTURE = 0x00000011
@@ -148,6 +149,22 @@ class OverlayView(QWidget):
             self._live_zone_pen = pen
             if self._live_zone_rect is not None:
                 self.update()
+
+    def apply_config(self, config: dict):
+        """Hot-updates font size, padding, and background opacity from Settings."""
+        cfg = config.get("overlay", {})
+        self._fitter = FontFitter(
+            family=cfg.get("font_family", "Segoe UI"),
+            max_size=min(16, int(cfg.get("font_size", 12))),
+            min_size=9,
+        )
+        bg = cfg.get("bg_color", [18, 22, 30, 225])
+        self._bg_brush = QBrush(QColor(*bg))
+        raw_pad = int(cfg.get("padding", 2))
+        self._h_pad = max(1, min(raw_pad, 6))
+        self._v_pad = max(0, min(raw_pad // 2, 3))
+        if self.isVisible():
+            self.update()
 
     def clear_bubbles_only(self):
         """Clears translated capsules while keeping the Live watch-zone border visible."""
@@ -565,7 +582,7 @@ class DirectTranslateDropdown(QWidget):
         self.setFixedSize(410, 224)
 
     def set_language(self, lang: str):
-        self.lang_label.setText("→ VIETNAMESE" if lang == "vi" else "→ ENGLISH")
+        self.lang_label.setText(f"→ {get_language_name(lang).upper()}")
 
     def anchor_to(self, hud_rect: QRect):
         screen = QApplication.screenAt(hud_rect.center()) or QApplication.primaryScreen()

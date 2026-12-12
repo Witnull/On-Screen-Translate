@@ -85,7 +85,14 @@ class FontFitter:
         flags = self.list_flags if prefer_wide else self.flags
 
         if match_box_width:
-            w = min(max_w, max(box_w, 44))
+            # Match original block width for normal/wide blocks; for tiny 2-3 char CJK tags (<110px),
+            # allow compact expansion up to 110px so 1-2 word translations stay on 1 crisp line
+            if box_w < 110:
+                single = metrics.boundingRect(text)
+                needed_w = single.width() + h_pad * 2 + 2
+                w = min(max_w, max(box_w, min(needed_w, 110)))
+            else:
+                w = min(max_w, max(box_w, 44))
             inner_w = max(24, w - h_pad * 2)
             bound = metrics.boundingRect(QRect(0, 0, inner_w, 10000), flags, text)
             h = max(metrics.height() + v_pad * 2, bound.height() + v_pad * 2)

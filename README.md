@@ -6,7 +6,7 @@
 ![OCR: RapidOCR](https://img.shields.io/badge/OCR-RapidOCR-5965E0?style=flat-square)
 ![Inference: llama.cpp](https://img.shields.io/badge/inference-llama.cpp-232323?style=flat-square)
 
-Translate screen text into **Vietnamese or English** with OCR and local or API-based language models. Built for manga, PDFs, games, and text you can’t select.
+Translate screen text into **any language** (English, Vietnamese, Japanese, Chinese, Korean, Spanish, French, German, and more) with OCR and local or API-based language models. Built for manga, PDFs, games, and text you can’t select.
 
 ## Demo
 

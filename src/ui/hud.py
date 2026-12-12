@@ -1,29 +1,24 @@
-from typing import Sequence
 from PyQt6.QtCore import Qt, QPoint, pyqtSignal
 from PyQt6.QtWidgets import QWidget, QHBoxLayout, QPushButton, QLabel, QMenu, QApplication
 
+from languages import LANGUAGE_LIST, get_language_name, normalize_lang_code
 from models import DisplayMode
-
-MODE_BUTTONS = (
-    (DisplayMode.OVERLAY, "Overlay"),
-    (DisplayMode.POINTER, "Point"),
-)
 
 
 class MiniHud(QWidget):
     """
-    Stable, fixed-size draggable floating HUD pill.
-    Controls: Snip, Display Mode (Overlay / Point), Direct Translate dropdown (Text ▾),
-    Target Language (VI / EN), Status, Clear, and Exit (✕).
+    Compact, draggable floating HUD pill.
+    Controls: Snip, Live, Mode toggle (Overlay / Point), Direct Text dropdown,
+    Target Language menu, Status, Clear, Settings (⚙), and Exit (✕).
     """
 
     snip_clicked = pyqtSignal()
     live_clicked = pyqtSignal()
     mode_selected = pyqtSignal(object)  # DisplayMode
-    backend_selected = pyqtSignal(str)  # "local", "megallm", "openrouter", ...
     direct_toggled = pyqtSignal(bool)
-    lang_toggled = pyqtSignal()
+    lang_selected = pyqtSignal(str)
     clear_clicked = pyqtSignal()
+    settings_clicked = pyqtSignal()
     quit_clicked = pyqtSignal()
     moved = pyqtSignal()
     move_finished = pyqtSignal(int, int)
@@ -32,16 +27,14 @@ class MiniHud(QWidget):
         self,
         initial_mode: DisplayMode = DisplayMode.OVERLAY,
         initial_lang: str = "vi",
-        initial_backend: str = "local",
-        backends: Sequence[str] = ("local", "megallm", "openrouter", "gemini", "ollama", "openai"),
         initial_pos: tuple[int, int] | None = None,
     ):
         super().__init__()
         self._drag_pos: QPoint | None = None
         self._direct_open = False
         self._live_active = False
-        self._backends = list(backends)
-        self._current_backend = initial_backend
+        self._current_mode = initial_mode
+        self._current_lang = normalize_lang_code(initial_lang)
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -153,29 +146,22 @@ class MiniHud(QWidget):
         self.live_btn.clicked.connect(self.live_clicked.emit)
         row.addWidget(self.live_btn)
 
-        self._mode_buttons: dict[DisplayMode, QPushButton] = {}
-        for mode, label in MODE_BUTTONS:
-            btn = QPushButton(label)
-            btn.setToolTip(f"Switch to {label} mode (Ctrl+Alt+M)")
-            btn.clicked.connect(lambda _=False, m=mode: self.mode_selected.emit(m))
-            self._mode_buttons[mode] = btn
-            row.addWidget(btn)
+        self.mode_btn = QPushButton()
+        self.mode_btn.setToolTip("Toggle Overlay / Point display mode (Ctrl+Alt+M)")
+        self.mode_btn.clicked.connect(
+            lambda: self.mode_selected.emit(self._current_mode.next_mode())
+        )
+        row.addWidget(self.mode_btn)
 
         self.direct_btn = QPushButton("Text ▾")
         self.direct_btn.setToolTip("Open direct text translation box")
         self.direct_btn.clicked.connect(self._toggle_direct)
         row.addWidget(self.direct_btn)
 
-        self.backend_btn = QPushButton()
-        self.backend_btn.setToolTip("Switch translation backend (Local GPU / API)")
-        self.backend_btn.clicked.connect(self._open_backend_menu)
-        self.set_backend(initial_backend)
-        row.addWidget(self.backend_btn)
-
-        self.lang_btn = QPushButton(initial_lang.upper())
-        self.lang_btn.setFixedWidth(34)
-        self.lang_btn.setToolTip("Switch target language VI / EN (Ctrl+Alt+L)")
-        self.lang_btn.clicked.connect(self.lang_toggled.emit)
+        self.lang_btn = QPushButton(f"{self._current_lang.upper()} ▾")
+        self.lang_btn.setFixedWidth(44)
+        self.lang_btn.setToolTip(f"Target language: {get_language_name(self._current_lang)} (Click to pick, Ctrl+Alt+L to cycle)")
+        self.lang_btn.clicked.connect(self._open_lang_menu)
         row.addWidget(self.lang_btn)
 
         self.status_label = QLabel("Ready")
@@ -188,6 +174,12 @@ class MiniHud(QWidget):
         self.clear_btn.setToolTip("Clear active overlay / translation (Ctrl+Alt+C)")
         self.clear_btn.clicked.connect(self.clear_clicked.emit)
         row.addWidget(self.clear_btn)
+
+        self.settings_btn = QPushButton("⚙")
+        self.settings_btn.setObjectName("clearBtn")
+        self.settings_btn.setToolTip("Open Settings & Setup (API keys, Local GGUF model, Language)")
+        self.settings_btn.clicked.connect(self.settings_clicked.emit)
+        row.addWidget(self.settings_btn)
 
         self.quit_btn = QPushButton("✕")
         self.quit_btn.setObjectName("quitBtn")
@@ -232,22 +224,17 @@ class MiniHud(QWidget):
         self.live_btn.style().polish(self.live_btn)
 
     def set_mode(self, mode: DisplayMode):
-        for key, btn in self._mode_buttons.items():
-            btn.setProperty("active", key == mode)
-            btn.style().unpolish(btn)
-            btn.style().polish(btn)
+        self._current_mode = mode
+        self.mode_btn.setText("Overlay" if mode == DisplayMode.OVERLAY else "Point")
 
     def set_language(self, lang: str):
-        self.lang_btn.setText(lang.upper())
+        self._current_lang = normalize_lang_code(lang)
+        self.lang_btn.setText(f"{self._current_lang.upper()} ▾")
+        self.lang_btn.setToolTip(
+            f"Target language: {get_language_name(self._current_lang)} (Click to pick, Ctrl+Alt+L to cycle)"
+        )
 
-    def set_backend(self, backend: str):
-        self._current_backend = backend
-        label = "Local" if backend == "local" else backend.capitalize()
-        if len(label) > 7:
-            label = label[:7]
-        self.backend_btn.setText(f"{label} ▾")
-
-    def _open_backend_menu(self):
+    def _open_lang_menu(self):
         menu = QMenu(self)
         menu.setStyleSheet("""
             QMenu {
@@ -260,7 +247,7 @@ class MiniHud(QWidget):
                 font-size: 11px;
             }
             QMenu::item {
-                padding: 5px 14px;
+                padding: 4px 14px;
                 border-radius: 4px;
             }
             QMenu::item:selected {
@@ -268,11 +255,11 @@ class MiniHud(QWidget):
                 color: #FFFFFF;
             }
         """)
-        for b in self._backends:
-            title = "Local (llama-server)" if b == "local" else f"API: {b}"
-            act = menu.addAction(("● " if b == self._current_backend else "   ") + title)
-            act.triggered.connect(lambda _=False, name=b: self.backend_selected.emit(name))
-        menu.exec(self.backend_btn.mapToGlobal(QPoint(0, self.backend_btn.height() + 4)))
+        for code, name, _ in LANGUAGE_LIST:
+            prefix = "● " if code == self._current_lang else "   "
+            act = menu.addAction(f"{prefix}{name} ({code.upper()})")
+            act.triggered.connect(lambda _=False, c=code: self.lang_selected.emit(c))
+        menu.exec(self.lang_btn.mapToGlobal(QPoint(0, self.lang_btn.height() + 4)))
 
     def set_status(self, text: str, color: str = "#7EE787", tooltip: str = ""):
         self.status_label.setText(text)

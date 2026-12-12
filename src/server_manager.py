@@ -131,9 +131,14 @@ class LlamaServerManager:
 
         self.exe_path = (self.root_dir / exe_rel).resolve()
         self.model_path = self._resolve_model_path(model_rel)
-        self.draft_model_path = (self.root_dir / draft_rel).resolve() if draft_rel else None
-        self.spec_type = self.config.get("spec_type", "draft-mtp")
+        self.spec_type = str(self.config.get("spec_type", "auto")).strip().lower()
         self.spec_draft_n_max = int(self.config.get("spec_draft_n_max", 4))
+        self.draft_model_path = self._resolve_draft_path(draft_rel)
+        self.use_builtin_mtp = (
+            self.spec_type in ("auto", "draft-mtp")
+            and self.draft_model_path is None
+            and self._has_builtin_mtp(self.model_path)
+        )
 
         raw_threads = self.config.get("threads", "auto")
         if isinstance(raw_threads, int) or (isinstance(raw_threads, str) and raw_threads.isdigit()):
@@ -168,6 +173,81 @@ class LlamaServerManager:
 
         atexit.register(self.stop)
 
+    @staticmethod
+    def _has_builtin_mtp(model_path: Path) -> bool:
+        """
+        Inspects the GGUF header/tensor table (first 16 MB, ~15ms) for embedded
+        Multi-Token Prediction tensors ('nextn' / 'mtp.'), so built-in MTP models
+        are detected accurately regardless of filename and without false positives.
+        """
+        if not model_path or not model_path.exists() or not model_path.is_file():
+            return False
+        try:
+            with open(model_path, "rb") as fp:
+                hdr = fp.read(16 * 1024 * 1024)
+            if not hdr.startswith(b"GGUF"):
+                return False
+            return (
+                b"nextn" in hdr
+                or b"mtp." in hdr
+                or b".mtp." in hdr
+                or b"mtp_" in hdr
+            )
+        except Exception:
+            return False
+
+    @staticmethod
+    def _is_draft_compatible(model_name: str, draft_name: str) -> bool:
+        m_name = model_name.lower()
+        d_name = draft_name.lower()
+        if m_name == d_name:
+            return False
+        if "translategemma" in m_name:
+            return False
+        for token in ("gemma-4", "gemma4", "gemma-3", "gemma3", "gemma", "qwen", "llama", "mistral", "nanbeige"):
+            if (token in d_name) != (token in m_name):
+                return False
+        return True
+
+    def _resolve_draft_path(self, draft_rel: str) -> Optional[Path]:
+        """
+        Resolves the configured draft model if it exists and matches the active model,
+        or auto-discovers a compatible MTP/DFlash draft GGUF in the model's folder / parent
+        directory when the user freely switches models.
+        """
+        if self.spec_type == "none":
+            return None
+        if draft_rel:
+            cand = (self.root_dir / draft_rel).resolve()
+            if cand.exists() and self._is_draft_compatible(self.model_path.name, cand.name):
+                return cand
+
+        # Auto-discover compatible MTP / DFlash draft model beside the selected model
+        search_dirs = []
+        if self.model_path.parent.exists():
+            search_dirs.append(self.model_path.parent)
+            if self.model_path.parent.parent.exists():
+                search_dirs.append(self.model_path.parent.parent)
+        local_model_dir = self.root_dir / "model"
+        if local_model_dir.exists():
+            search_dirs.append(local_model_dir)
+
+        seen = set()
+        for d in search_dirs:
+            if d in seen:
+                continue
+            seen.add(d)
+            # Check direct children and 1-level subdirs for *mtp*.gguf or *dflash*.gguf
+            for pattern in ("*mtp*.gguf", "*dflash*.gguf", "*/*mtp*.gguf", "*/*dflash*.gguf"):
+                try:
+                    for cand in d.glob(pattern):
+                        if cand.is_file() and self._is_draft_compatible(self.model_path.name, cand.name):
+                            log.info("Auto-discovered compatible draft model: %s", cand)
+                            return cand.resolve()
+                except Exception:
+                    continue
+        return None
+
     def _resolve_model_path(self, model_rel: str) -> Path:
         candidate = (self.root_dir / model_rel).resolve()
         if candidate.exists():
@@ -191,15 +271,13 @@ class LlamaServerManager:
           MTP runs at peak tokens/sec with zero multi-slot contention and full KV reuse.
         - Scales prompt prefill batch (-b/-ub), ctx_size, KV quantization, and --fit.
         """
-        has_draft = bool(self.draft_model_path and self.draft_model_path.exists())
-        # Prevent pairing a mismatched draft model (e.g. Gemma draft with Qwen model)
-        if has_draft:
-            m_name = self.model_path.name.lower()
-            d_name = self.draft_model_path.name.lower()
-            for fam in ("gemma", "qwen", "llama", "mistral"):
-                if (fam in d_name) != (fam in m_name):
-                    has_draft = False
-                    break
+        has_draft = bool(
+            self.draft_model_path
+            and self.draft_model_path.exists()
+            and self._is_draft_compatible(self.model_path.name, self.draft_model_path.name)
+        )
+        if self.spec_type == "none":
+            has_draft = False
 
         # Fast 150ms TCP probe first so we don't stall 2-3s on Windows when port is closed
         if self._is_port_open(timeout=0.15):
@@ -232,8 +310,9 @@ class LlamaServerManager:
             else 0.0
         )
 
-        # Reserve ~700 MiB for DirectML OCR + Windows DWM compositor
-        headroom_mb = free_mb - model_mb - draft_mb - 700.0
+        # Reserve VRAM for DirectML OCR + Windows DWM (tighter reserve on 4GB GPUs so 2.3GB models fit 100% on GPU!)
+        reserve_mb = 480.0 if total_mb <= 4608 else 700.0
+        headroom_mb = free_mb - model_mb - draft_mb - reserve_mb
 
         # Explicit slots override if integer
         explicit_slots = None
@@ -249,8 +328,8 @@ class LlamaServerManager:
         ):
             explicit_ngl = int(configured_ngl)
 
-        # With single-shot JSON batching + draft-mtp, 1 slot maximizes MTP acceptance & KV cache reuse
-        optimal_slots = 1 if has_draft else 2
+        # With single-shot JSON batching + MTP/DFlash (external or built-in), 1 slot maximizes speed & KV reuse
+        optimal_slots = 1 if (has_draft or getattr(self, "use_builtin_mtp", False)) else 2
 
         if headroom_mb >= 2000:
             slots, ctx, ngl, use_draft, kv_q, margin = optimal_slots, max(configured_ctx, 4096), 99, has_draft, True, 0
@@ -258,13 +337,15 @@ class LlamaServerManager:
         elif headroom_mb >= 900:
             slots, ctx, ngl, use_draft, kv_q, margin = 1, min(max(configured_ctx, 2048), 4096), 99, has_draft, True, 0
             b_sz, ub_sz = 1024, 1024
-        elif headroom_mb >= 350:
+        elif headroom_mb >= 180:
+            # 4GB VRAM GPU with 1.2GB-2.5GB model (e.g. HY-MT-1.8B or TranslateGemma-4B Q4_K_M):
+            # Fits 100% on GPU with q8_0 KV cache -> fast load and fast inference!
             slots, ctx, ngl, use_draft, kv_q, margin = 1, min(configured_ctx, 2048), 99, False, True, 0
-            b_sz, ub_sz = 1024, 512
+            b_sz, ub_sz = 512, 512
         else:
-            # Low-VRAM GPU (e.g. GTX 1650 4GB with 4GB model):
+            # Low-VRAM GPU with oversized model (e.g. 4GB GPU + 4GB model):
             # Let llama.cpp --fit automatically offload the max layers that safely fit in VRAM
-            slots, ctx, ngl, use_draft, kv_q, margin = 1, min(configured_ctx, 1536), None, False, False, 768
+            slots, ctx, ngl, use_draft, kv_q, margin = 1, min(configured_ctx, 1536), None, False, False, 640
             b_sz, ub_sz = 512, 512
             self.threads = max(self.threads, min(8, max(4, (os.cpu_count() or 4) // 2)))
 
@@ -279,6 +360,33 @@ class LlamaServerManager:
             free_mb, total_mb, model_mb, slots, ctx, ngl_desc, use_draft, b_sz, ub_sz, self.threads,
         )
         return slots, ctx, ngl, use_draft, kv_q, margin, b_sz, ub_sz
+
+    def _resolve_spec_type(self, has_draft: bool, has_builtin_mtp: bool = False) -> str:
+        """
+        Resolves effective llama-server --spec-type across all cases:
+        - 'auto' + external draft file: infers 'draft-dflash', 'draft-mtp', 'draft-eagle3', or 'draft-simple'.
+        - 'auto' + built-in MTP tensors in main GGUF: selects 'draft-mtp' (no draft file needed).
+        - Explicit values ('draft-mtp', 'draft-dflash', 'ngram-cache', 'none', etc.) are honored.
+        """
+        st = (self.spec_type or "auto").strip().lower()
+        if st == "none":
+            return "none"
+        if st.startswith("ngram-"):
+            return st
+        if st == "auto":
+            if has_draft and self.draft_model_path is not None:
+                d_name = self.draft_model_path.name.lower()
+                if "dflash" in d_name:
+                    return "draft-dflash"
+                if "mtp" in d_name:
+                    return "draft-mtp"
+                if "eagle" in d_name:
+                    return "draft-eagle3"
+                return "draft-simple"
+            if has_builtin_mtp:
+                return "draft-mtp"
+            return "none"
+        return st
 
     def _build_cmd(self, cpu_fallback: bool = False) -> List[str]:
         if cpu_fallback:
@@ -326,20 +434,27 @@ class LlamaServerManager:
         if self.use_kv_quant:
             cmd.extend(["-ctk", str(self.kv_cache_type), "-ctv", str(self.kv_cache_type)])
 
-        if self.use_draft and self.draft_model_path and self.draft_model_path.exists():
+        has_draft_file = bool(self.use_draft and self.draft_model_path and self.draft_model_path.exists())
+        has_builtin_mtp = bool(getattr(self, "use_builtin_mtp", False)) and not has_draft_file
+        resolved_spec = self._resolve_spec_type(
+            has_draft=has_draft_file, has_builtin_mtp=has_builtin_mtp
+        )
+
+        if has_draft_file and resolved_spec != "none" and not resolved_spec.startswith("ngram-"):
             cmd.extend([
-                "--spec-type", str(self.spec_type),
+                "--spec-type", resolved_spec,
                 "--spec-draft-model", str(self.draft_model_path),
                 "--spec-draft-ngl", str(self.gpu_layers if self.gpu_layers is not None else 99),
                 "--spec-draft-n-max", str(self.spec_draft_n_max),
             ])
-        elif self.spec_type and self.spec_type.lower() != "none" and not (self.draft_model_path and self.draft_model_path.exists()):
-            # Built-in MTP (e.g. Qwen3.5-4B has built-in MTP heads inside the main GGUF)
-            if "qwen3.5" in self.model_path.name.lower() or "mtp" in self.model_path.name.lower():
-                cmd.extend([
-                    "--spec-type", str(self.spec_type),
-                    "--spec-draft-n-max", str(self.spec_draft_n_max),
-                ])
+        elif resolved_spec.startswith("ngram-"):
+            cmd.extend(["--spec-type", resolved_spec])
+        elif resolved_spec == "draft-mtp" and has_builtin_mtp:
+            # Built-in MTP heads inside the main GGUF (verified via GGUF header scan)
+            cmd.extend([
+                "--spec-type", "draft-mtp",
+                "--spec-draft-n-max", str(self.spec_draft_n_max),
+            ])
 
         return cmd
 
@@ -430,6 +545,17 @@ class LlamaServerManager:
             ok, err = self._launch_and_wait(self._build_cmd(cpu_fallback=False), client, timeout_sec)
             if ok or self._stopped:
                 return ok
+
+            # If speculative decoding / draft / built-in MTP caused GPU launch failure, retry GPU-only first!
+            if self.use_draft or getattr(self, "use_builtin_mtp", False) or (self.spec_type not in ("none", "")):
+                log.warning("GPU launch with speculative decoding failed (%s). Retrying GPU without spec...", err)
+                self.use_draft = False
+                self.use_builtin_mtp = False
+                self.spec_type = "none"
+                ok_nospec, err_nospec = self._launch_and_wait(self._build_cmd(cpu_fallback=False), client, timeout_sec)
+                if ok_nospec or self._stopped:
+                    return ok_nospec
+                err = err_nospec
 
             log.warning("GPU launch failed (%s). Retrying in safe CPU fallback mode...", err)
             self.parallel_slots = 1

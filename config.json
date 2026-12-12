@@ -40,9 +40,9 @@
   },
   "server": {
     "exe_path": "exe\\llama-windows-x64-cuda12.4\\llama-server.exe",
-    "model_path": "E:\\ScreenHelper\\model\\gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf",
+    "model_path": "F:\\Models\\HY-MT1.5-1.8B.i1-Q4_K_M.gguf",
     "draft_model_path": "E:\\ScreenHelper\\model\\mtp-gemma-4-E4B-it-Q8_0.gguf",
-    "spec_type": "draft-mtp",
+    "spec_type": "auto",
     "spec_draft_n_max": 4,
     "host": "127.0.0.1",
     "port": 8080,
@@ -60,6 +60,8 @@
       "vi",
       "en"
     ],
+    "temperature": 1.0,
+    "style": "literal",
     "max_batch_size": 12,
     "cache_size": 2000
   },
@@ -100,8 +102,8 @@
     "border_radius": 3,
     "padding": 2,
     "hud_pos": [
-      971,
-      146
+      965,
+      89
     ]
   },
   "hotkeys": {

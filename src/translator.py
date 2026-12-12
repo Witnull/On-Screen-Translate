@@ -12,6 +12,15 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Callable, Dict, Iterator, List, Optional, Set, Tuple
 import httpx
 
+from languages import (
+    LANG_NAMES,
+    LANG_NAMES_ZH,
+    detect_source_lang,
+    get_language_name,
+    get_language_name_zh,
+    is_already_target,
+    normalize_lang_code,
+)
 from logger import get_logger
 
 log = get_logger("translator")
@@ -21,17 +30,6 @@ _JSON_PAIR_RE = re.compile(r'"(\d+)"\s*:\s*"((?:\\.|[^"\\])*)"')
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 _UNCLOSED_THINK_RE = re.compile(r"<think>.*$", re.DOTALL | re.IGNORECASE)
 _CODE_FENCE_RE = re.compile(r"```(?:json|text)?\s*(.*?)```", re.DOTALL | re.IGNORECASE)
-
-LANG_NAMES = {
-    "vi": "Vietnamese",
-    "en": "English",
-}
-
-_VI_CHARS = frozenset(
-    "ăâđêôơưĂÂĐÊÔƠƯ"
-    "áàảãạấầẩẫậắằẳẵặéèẻẽẹếềểễệíìỉĩịóòỏõọốồổỗộớờởỡợúùủũụứừửữựýỳỷỹỵ"
-    "ÁÀẢÃẠẤẦẨẪẬẮẰẲẴẶÉÈẺẼẸẾỀỂỄỆÍÌỈĨỊÓÒỎÕỌỐỒỔỖỘỚỜỞỠỢÚÙỦŨỤỨỪỬỮỰÝỲỶỸỴ"
-)
 
 
 @dataclass
@@ -137,11 +135,15 @@ class LLMTranslator:
         provider: str = "local",
         model: str = "",
         api_key: str = "",
+        temperature: float = 0.4,
+        style: str = "natural",
     ):
         self.target_lang = target_lang
         self.cache_size = cache_size
         self.max_batch_size = max(1, int(max_batch_size))
         self.max_workers = max(1, int(max_workers))
+        self.temperature = max(0.0, min(1.5, float(temperature)))
+        self.style = (style or "natural").strip().lower()
         self.cache: OrderedDict[Tuple[str, str, str], str] = OrderedDict()
         self._cache_lock = threading.Lock()
         self._client_lock = threading.Lock()
@@ -171,6 +173,36 @@ class LLMTranslator:
     def is_remote_api(self) -> bool:
         return self.provider != "local" and not (
             "127.0.0.1" in self.base_url or "localhost" in self.base_url
+        )
+
+    @property
+    def is_translategemma(self) -> bool:
+        return "translategemma" in (self.model or "").lower()
+
+    @property
+    def is_hymt(self) -> bool:
+        m = (self.model or "").lower()
+        return "hy-mt" in m or "hymt" in m or "hunyuan-mt" in m
+
+    @property
+    def is_specialized_mt(self) -> bool:
+        return self.is_translategemma or self.is_hymt
+
+    @staticmethod
+    def _detect_source_lang(text: str, target: str) -> Tuple[str, str]:
+        return detect_source_lang(text, target)
+
+    def _build_translategemma_prompt(self, text: str, target: str) -> str:
+        src_name, src_code = self._detect_source_lang(text, target)
+        tgt_code = normalize_lang_code(target)
+        tgt_name = get_language_name(tgt_code)
+        return (
+            f"You are a professional {src_name} ({src_code}) to {tgt_name} ({tgt_code}) translator. "
+            f"Your goal is to accurately convey the meaning and nuances of the original {src_name} text "
+            f"while adhering to {tgt_name} grammar, vocabulary, and cultural sensitivities. "
+            f"Produce only the {tgt_name} translation, without any additional explanations or commentary. "
+            f"Please translate the following {src_name} text into {tgt_name}:\n\n"
+            f"{text.strip()}"
         )
 
     def _build_client(self, base_url: str, provider: str, api_key: str) -> httpx.Client:
@@ -330,13 +362,90 @@ class LLMTranslator:
             detail=f"({provider}) HTTP {status}: {snippet}",
         )
 
-    def _make_payload(self, target: str, user_content: str, max_tokens: int, stream: bool) -> dict:
-        payload: dict = {
+    def _build_hymt_prompt(self, text: str, target: str, context: str = "") -> str:
+        """
+        Official Tencent HY-MT1.5 prompt template:
+        - Uses Chinese instruction framing when source is Chinese (ZH).
+        - Uses English instruction framing for non-Chinese text (prevents 1.8B model
+          from accidentally translating English context blocks).
+        - Only attaches context for genuinely ambiguous short segments or Chinese context,
+          capped cleanly so the 1.8B model never echoes surrounding bubbles.
+        """
+        clean = text.strip()
+        tgt_en = get_language_name(target)
+        tgt_zh = get_language_name_zh(target)
+        _, src_code = self._detect_source_lang(clean, target)
+
+        ctx = context.strip() if context else ""
+        # HY-MT1.5's native contextual template is trained on Chinese framing and works
+        # reliably for Chinese source text (e.g. 开 -> Mở vs Bật), whereas 1.8B tends to
+        # echo English context blocks on 1-word English inputs.
+        if ctx and ctx != clean and src_code == "zh":
+            return (
+                f"{ctx[:240]}\n"
+                f"参考上面的信息，把下面的文本翻译成{tgt_zh}，注意不需要翻译上文，也不要额外解释：\n\n"
+                f"{clean}"
+            )
+
+        if src_code == "zh":
+            return (
+                f"将以下文本翻译为{tgt_zh}，注意只需要输出翻译后的结果，不要额外解释：\n\n"
+                f"{clean}"
+            )
+        return (
+            f"Translate the following segment into {tgt_en}, without additional explanation.\n\n"
+            f"{clean}"
+        )
+
+    def _make_payload(
+        self,
+        target: str,
+        user_content: str,
+        max_tokens: int,
+        stream: bool,
+        context: str = "",
+    ) -> dict:
+        if self.is_translategemma:
+            payload: dict = {
+                "messages": [
+                    {"role": "user", "content": self._build_translategemma_prompt(user_content, target)},
+                ],
+                "temperature": min(self.temperature, 0.35),
+                "top_p": 0.9,
+                "max_tokens": max_tokens,
+                "stream": stream,
+            }
+            if self.provider == "local":
+                payload["cache_prompt"] = True
+                payload["top_k"] = 40
+            elif self.model:
+                payload["model"] = self.model
+            return payload
+
+        if self.is_hymt:
+            payload = {
+                "messages": [
+                    {"role": "user", "content": self._build_hymt_prompt(user_content, target, context)},
+                ],
+                "temperature": self.temperature,
+                "top_p": 0.7,
+                "top_k": 20,
+                "repeat_penalty": 1.05,
+                "max_tokens": max_tokens,
+                "stream": stream,
+            }
+            if self.provider == "local":
+                payload["cache_prompt"] = True
+            elif self.model:
+                payload["model"] = self.model
+            return payload
+
+        payload = {
             "messages": [
                 {"role": "system", "content": self._system_prompt(target)},
                 {"role": "user", "content": user_content},
             ],
-            "temperature": 0.25,
+            "temperature": self.temperature,
             "top_p": 0.9,
             "max_tokens": max_tokens,
             "stream": stream,
@@ -452,22 +561,33 @@ class LLMTranslator:
         self.last_error = last_err
         return None, last_err
 
-    @staticmethod
-    def _batch_system_prompt(target: str) -> str:
-        target_name = LANG_NAMES.get(target, "Vietnamese")
-        if target == "vi":
+    def _style_instruction(self, target: str) -> str:
+        is_vi = normalize_lang_code(target) == "vi"
+        if self.style == "concise":
             return (
-                "You are a native Vietnamese localizer (manga, games, apps, web).\n"
-                "Translate each numbered item in the JSON object into natural, fluent Vietnamese by full meaning using the other items as context — NEVER word-for-word or stiff literal calques.\n"
-                "- Match the tone: natural everyday spoken Vietnamese for dialogue/manga; short, natural Vietnamese for UI/menus.\n"
-                "- Use natural Vietnamese capitalization (do NOT copy English Title Case).\n"
-                "- Keep brand names, proper nouns, code, and common tech terms natural. Never output slash alternatives (like 'anh/cô').\n"
-                "- Return ONLY a valid JSON object mapping each string ID (\"1\", \"2\", ...) to its Vietnamese translation, with no extra text."
+                "Keep translations ultra-concise and punchy for UI labels, menus, and compact game boxes."
+            )
+        if self.style == "literal":
+            return (
+                "Prioritize precision and faithful terminology for technical docs, code, and UI."
+            )
+        if is_vi:
+            return (
+                "Use smooth, expressive everyday Vietnamese for dialogue/manga, natural Hán-Việt for Chinese fantasy/cultivation titles & terms (e.g. Yêu Thần Ký, Võ Luyện Đỉnh Phong), "
+                "and concise standard Vietnamese for UI/menus. Avoid stiff word-for-word calques and do NOT copy English Title Case."
             )
         return (
-            f"You are a native {target_name} localizer (manga, games, apps, web).\n"
-            f"Translate each numbered item in the JSON object into natural, idiomatic {target_name} by full meaning using the other items as context — NEVER word-for-word.\n"
-            f"- Match the tone (expressive for dialogue/manga, concise for UI/menus) and pick one best phrasing (no slash alternatives).\n"
+            "Use smooth, idiomatic, native-sounding phrasing that matches the tone (expressive for manga/dialogue, concise for UI/menus); avoid stiff literal calques."
+        )
+
+    def _batch_system_prompt(self, target: str) -> str:
+        target_name = get_language_name(target)
+        style_rule = self._style_instruction(target)
+        return (
+            f"You are a skilled native {target_name} localizer (manga, games, apps, web).\n"
+            f"Translate each numbered item in the JSON object into fluent, natural {target_name} by full meaning using the other items as context.\n"
+            f"- {style_rule}\n"
+            f"- Keep brand names, proper nouns, and code terms natural. Never output slash alternatives (like 'anh/cô').\n"
             f"- Return ONLY a valid JSON object mapping each string ID (\"1\", \"2\", ...) to its {target_name} translation, with no extra text."
         )
 
@@ -770,8 +890,19 @@ class LLMTranslator:
         return out, None
 
     def set_target_language(self, lang: str):
-        if lang in LANG_NAMES:
-            self.target_lang = lang
+        norm = normalize_lang_code(lang)
+        if norm:
+            self.target_lang = norm
+
+    def set_temperature(self, temp: float):
+        self.temperature = max(0.0, min(1.5, float(temp)))
+
+    def set_style(self, style: str):
+        s = (style or "natural").strip().lower()
+        if s in ("natural", "concise", "literal"):
+            self.style = s
+            with self._cache_lock:
+                self.cache.clear()
 
     @staticmethod
     def _cache_key(text: str, lang: str, context: str = "") -> Tuple[str, str, str]:
@@ -801,31 +932,17 @@ class LLMTranslator:
 
     @staticmethod
     def _is_already_target(text: str, target: str) -> bool:
-        if target == "vi":
-            letters = sum(1 for c in text if c.isalpha())
-            if letters >= 6:
-                vi_count = sum(1 for c in text if c in _VI_CHARS)
-                if vi_count / letters >= 0.12:
-                    return True
-        return False
+        return is_already_target(text, target)
 
-    @staticmethod
-    def _system_prompt(target: str) -> str:
-        target_name = LANG_NAMES.get(target, "Vietnamese")
-        if target == "vi":
-            return (
-                "You are a native Vietnamese localizer (manga, games, apps, web).\n"
-                "Translate into natural, fluent Vietnamese by full meaning — NEVER word-for-word or stiff literal calques.\n"
-                "- Match the tone: natural everyday spoken Vietnamese for dialogue/manga; short, natural Vietnamese for UI/menus.\n"
-                "- Use natural Vietnamese capitalization (do NOT copy English Title Case).\n"
-                "- Keep brand names, proper nouns, code, and common tech terms natural. Never output slash alternatives (like 'anh/cô').\n"
-                "- If screen context is provided, use it only to disambiguate pronouns and meaning. Output ONLY the final Vietnamese translation."
-            )
+    def _system_prompt(self, target: str) -> str:
+        target_name = get_language_name(target)
+        style_rule = self._style_instruction(target)
         return (
-            f"You are a native {target_name} localizer (manga, games, apps, web).\n"
-            f"Translate into natural, idiomatic {target_name} by full meaning (expressive for dialogue/manga, concise for UI/menus).\n"
-            f"- Pick one best phrasing (no slash alternatives). If screen context is given, use it only to disambiguate.\n"
-            f"- Output ONLY the final {target_name} translation."
+            f"You are a skilled native {target_name} localizer (manga, games, apps, web).\n"
+            f"Translate into fluent, natural {target_name} by full meaning.\n"
+            f"- {style_rule}\n"
+            f"- Keep brand names, proper nouns, and code terms natural. Never output slash alternatives (like 'anh/cô').\n"
+            f"- If screen context is provided, use it only to disambiguate pronouns and meaning. Output ONLY the final {target_name} translation."
         )
 
     @staticmethod
@@ -965,11 +1082,19 @@ class LLMTranslator:
             return cached, True, None
 
         clean = text.strip()
+        # Never feed multi-bubble shared_ctx dumps to HY-MT1.5-1.8B (1.8B echoes the context block
+        # on short 2-4 char tags, turning a small tag into a giant chunk of text!)
+        hymt_ctx = ""
+        if self.is_hymt and context and len(context.strip()) <= 120 and "\n" not in context.strip():
+            hymt_ctx = context.strip()
+
+        msg_content = clean if self.is_specialized_mt else self._build_user_message(clean, context)
         payload = self._make_payload(
             target,
-            self._build_user_message(clean, context),
+            msg_content,
             max_tokens=self._estimate_max_tokens(clean, cap=1024),
             stream=False,
+            context=hymt_ctx,
         )
 
         resp, err = self._post_with_retry(
@@ -991,6 +1116,11 @@ class LLMTranslator:
             try:
                 raw_out, diag = self._extract_message_content(resp)
                 translated = self._clean_output(raw_out, clean)
+                # Guard against 1.8B MT models echoing multiline context on a single-line source
+                if self.is_hymt and "\n" not in clean and "\n" in translated:
+                    non_empty = [ln.strip() for ln in translated.splitlines() if ln.strip()]
+                    if non_empty:
+                        translated = non_empty[-1]
                 if translated:
                     self._add_to_cache(text, target, translated, context)
                     return translated, True, None
@@ -1094,9 +1224,9 @@ class LLMTranslator:
                 return BatchResult(results, succeeded, error=err)
             return BatchResult(results, succeeded)
 
-        # Use chunked single-request JSON batching for both remote APIs (avoids 429s)
-        # and local llama-server (1x prompt prefill + keeps 1 active slot so draft-mtp runs at full speed!)
-        if len(pending) > 1:
+        # Use chunked single-request JSON batching for general chat LLMs (remote APIs & local Gemma/Qwen),
+        # EXCEPT specialized single-turn MT models (TranslateGemma / HY-MT) which use native MT prompts!
+        if len(pending) > 1 and not self.is_specialized_mt:
             last_err: Optional[TranslationError] = None
             chunk_size = max(1, self.max_batch_size)
             for start in range(0, len(pending), chunk_size):

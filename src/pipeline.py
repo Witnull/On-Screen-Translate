@@ -3,7 +3,7 @@ from difflib import SequenceMatcher
 import re
 import threading
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import List, Optional, Tuple
 import cv2
 import numpy as np
 from PyQt6.QtCore import QObject, QRect, pyqtSignal
@@ -64,6 +64,7 @@ class SnipPipeline(QObject):
         self._live_last_api_ts: float = 0.0
         self._live_last_norm_all: str = ""
         self._live_last_boxes: List[Tuple[int, int]] = []
+        self._live_last_bubbles: List[Bubble] = []
         self._live_bubble_cache: OrderedDict[Tuple[str, str], str] = OrderedDict()
         self._live_cache_lock = threading.Lock()
         self._live_empty_streak: int = 0
@@ -152,6 +153,7 @@ class SnipPipeline(QObject):
         self._live_last_api_ts = 0.0
         self._live_last_norm_all = ""
         self._live_last_boxes = []
+        self._live_last_bubbles = []
         self._live_empty_streak = 0
         self._live_busy.clear()
         self.live_state_changed.emit("watching")
@@ -167,8 +169,63 @@ class SnipPipeline(QObject):
         self._live_dirty = False
         self._live_last_norm_all = ""
         self._live_last_boxes = []
+        self._live_last_bubbles = []
         self._live_empty_streak = 0
         self.live_cleared.emit()
+
+    @staticmethod
+    def _compute_dirty_roi(
+        prev_thumb: Optional[np.ndarray],
+        cur_thumb: np.ndarray,
+        img_w: int,
+        img_h: int,
+    ) -> Optional[Tuple[int, int, int, int]]:
+        """
+        Partitions the 96x54 grayscale thumbnail into a 6x6 tile grid to find
+        only the changed sub-region. Returns (x1, y1, x2, y2) in full-image pixel
+        coordinates if <55% of tiles changed, or None to trigger a full-frame OCR.
+        """
+        if prev_thumb is None or prev_thumb.shape != cur_thumb.shape:
+            return None
+        th, tw = cur_thumb.shape[:2]
+        rows, cols = 6, 6
+        tile_h = max(1, th // rows)
+        tile_w = max(1, tw // cols)
+        diff = cv2.absdiff(cur_thumb, prev_thumb)
+
+        dirty_cells: List[Tuple[int, int]] = []
+        for r in range(rows):
+            ry1 = r * tile_h
+            ry2 = th if r == rows - 1 else (r + 1) * tile_h
+            for c in range(cols):
+                cx1 = c * tile_w
+                cx2 = tw if c == cols - 1 else (c + 1) * tile_w
+                patch = diff[ry1:ry2, cx1:cx2]
+                if float(np.mean(patch > 18)) >= 0.03 or float(patch.mean()) >= 2.5:
+                    dirty_cells.append((r, c))
+
+        if not dirty_cells:
+            return None
+        if len(dirty_cells) / float(rows * cols) >= 0.55:
+            return None
+
+        min_r = min(r for r, _ in dirty_cells)
+        max_r = max(r for r, _ in dirty_cells)
+        min_c = min(c for _, c in dirty_cells)
+        max_c = max(c for _, c in dirty_cells)
+
+        margin = 14
+        x1 = max(0, int((min_c / cols) * img_w) - margin)
+        y1 = max(0, int((min_r / rows) * img_h) - margin)
+        x2 = min(img_w, int(((max_c + 1) / cols) * img_w) + margin)
+        y2 = min(img_h, int(((max_r + 1) / rows) * img_h) + margin)
+
+        if (x2 - x1) < 24 or (y2 - y1) < 24:
+            return None
+        # Only use partial crop if it genuinely saves area (<65% of full height or area)
+        if (x2 - x1) * (y2 - y1) >= img_w * img_h * 0.65:
+            return None
+        return (x1, y1, x2, y2)
 
     def submit_live_frame(self, image_bgr: np.ndarray, watch_rect: QRect, target_lang: str):
         """
@@ -246,47 +303,93 @@ class SnipPipeline(QObject):
             if self._live_last_api_ts > 0 and since_last < self._api_min_interval_s:
                 return
 
+        prev_processed = self._live_last_processed_thumb
+        img_h, img_w = image_bgr.shape[:2]
+        dirty_roi = (
+            self._compute_dirty_roi(prev_processed, small, img_w, img_h)
+            if self._live_last_bubbles
+            else None
+        )
+
         self._live_last_processed_thumb = small
         self._live_dirty = False
         self._live_busy.set()
         req_id = self._active_req_id
         threading.Thread(
             target=self._live_worker,
-            args=(req_id, image_bgr, QRect(watch_rect), target_lang),
+            args=(req_id, image_bgr, QRect(watch_rect), target_lang, dirty_roi),
             daemon=True,
             name="live-worker",
         ).start()
 
     def _live_worker(
-        self, req_id: int, image_bgr: np.ndarray, watch_rect: QRect, target_lang: str
+        self,
+        req_id: int,
+        image_bgr: np.ndarray,
+        watch_rect: QRect,
+        target_lang: str,
+        dirty_roi: Optional[Tuple[int, int, int, int]] = None,
     ):
         try:
             if not self._live_active or self._is_stale(req_id):
                 return
 
             img_h, img_w = image_bgr.shape[:2]
-            raw_bubbles = self.ocr.detect_paragraphs(image_bgr)
+            sx = watch_rect.width() / max(1, img_w)
+            sy = watch_rect.height() / max(1, img_h)
+
+            preserved_bubbles: List[Bubble] = []
+            if dirty_roi is not None and self._live_last_bubbles:
+                dx1, dy1, dx2, dy2 = dirty_roi
+                sub_img = image_bgr[dy1:dy2, dx1:dx2]
+                raw_sub = self.ocr.detect_paragraphs(sub_img)
+                raw_bubbles = []
+                for b in raw_sub:
+                    bx, by, bw, bh = b["box"]
+                    raw_bubbles.append({
+                        "text": b["text"],
+                        "box": [bx + dx1, by + dy1, bw, bh],
+                        "confidence": b["confidence"],
+                    })
+                dirty_logical = QRect(
+                    round(dx1 * sx),
+                    round(dy1 * sy),
+                    max(1, round((dx2 - dx1) * sx)),
+                    max(1, round((dy2 - dy1) * sy)),
+                )
+                for old_b in self._live_last_bubbles:
+                    if not old_b.rel_rect.intersects(dirty_logical):
+                        preserved_bubbles.append(
+                            Bubble(
+                                index=old_b.index,
+                                rel_rect=QRect(old_b.rel_rect),
+                                screen_rect=QRect(old_b.screen_rect),
+                                original=old_b.original,
+                                translated=old_b.translated,
+                                done=old_b.done,
+                            )
+                        )
+            else:
+                raw_bubbles = self.ocr.detect_paragraphs(image_bgr)
+
             if not self._live_active or self._is_stale(req_id):
                 return
 
-            if not raw_bubbles:
+            if not raw_bubbles and not preserved_bubbles:
                 self._live_empty_streak += 1
                 if self._live_empty_streak >= 2 and self._live_last_norm_all:
                     self._live_last_norm_all = ""
                     self._live_last_boxes = []
+                    self._live_last_bubbles = []
                     self.live_cleared.emit()
                     self.live_state_changed.emit("watching")
                     self._emit_status("Live", "#7EE787", "Watching region (no text)")
                 return
 
             self._live_empty_streak = 0
-            sx = watch_rect.width() / max(1, img_w)
-            sy = watch_rect.height() / max(1, img_h)
 
-            bubbles = []
-            norm_parts = []
-            centers: List[Tuple[int, int]] = []
-            for idx, b in enumerate(raw_bubbles):
+            bubbles: List[Bubble] = list(preserved_bubbles)
+            for b in raw_bubbles:
                 bx, by, bw, bh = b["box"]
                 rx = round(bx * sx)
                 ry = round(by * sy)
@@ -296,19 +399,25 @@ class SnipPipeline(QObject):
                 screen_rect = QRect(watch_rect.x() + rx, watch_rect.y() + ry, rw, rh)
                 bubbles.append(
                     Bubble(
-                        index=idx,
+                        index=len(bubbles),
                         rel_rect=rel_rect,
                         screen_rect=screen_rect,
                         original=b["text"],
                     )
                 )
-                norm_parts.append(_NORM_RE.sub("", b["text"]).lower())
-                centers.append((rx + rw // 2, ry + rh // 2))
+
+            bubbles.sort(key=lambda b: (b.rel_rect.y(), b.rel_rect.x()))
+            norm_parts: List[str] = []
+            centers: List[Tuple[int, int]] = []
+            for idx, b in enumerate(bubbles):
+                b.index = idx
+                norm_parts.append(_NORM_RE.sub("", b.original).lower())
+                centers.append((b.rel_rect.center().x(), b.rel_rect.center().y()))
 
             norm_all = "|".join(norm_parts)
 
             # Layer 3: Fuzzy text + position stability gate (ignores OCR jitter!)
-            if self._live_last_norm_all:
+            if self._live_last_norm_all and dirty_roi is None:
                 sim = SequenceMatcher(None, norm_all, self._live_last_norm_all).ratio()
                 same_pos = (
                     len(centers) == len(self._live_last_boxes)
@@ -323,6 +432,8 @@ class SnipPipeline(QObject):
             # Check per-bubble exact + fuzzy cache so unchanged bubbles never hit LLM/API
             uncached_indices: List[int] = []
             for idx, b in enumerate(bubbles):
+                if b.done and b.translated:
+                    continue
                 cached_tr = self._lookup_live_cache(target_lang, norm_parts[idx])
                 if cached_tr:
                     b.translated = cached_tr
@@ -337,10 +448,11 @@ class SnipPipeline(QObject):
                 bubbles=bubbles,
             )
 
-            # All bubbles already cached (e.g. slight scroll or 1-char OCR jitter) -> 0ms!
+            # All bubbles already cached/preserved -> instant 0ms update!
             if not uncached_indices:
                 self._live_last_norm_all = norm_all
                 self._live_last_boxes = centers
+                self._live_last_bubbles = self._snapshot(result).bubbles
                 self.live_state_changed.emit("watching")
                 self.result_updated.emit(self._snapshot(result))
                 return
@@ -403,6 +515,7 @@ class SnipPipeline(QObject):
             if len(batch_res.succeeded_indices) == len(to_translate):
                 self._live_last_norm_all = norm_all
                 self._live_last_boxes = centers
+                self._live_last_bubbles = self._snapshot(result).bubbles
             else:
                 # Partial parse miss: allow next tick to retry missing items
                 self._live_dirty = True

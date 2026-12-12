@@ -15,6 +15,7 @@ from pystray import MenuItem as item, Menu
 import keyboard
 
 from config import ROOT_DIR, load_config, load_dotenv, resolve_provider_settings, save_config
+from languages import LANGUAGE_LIST, normalize_lang_code
 from logger import setup_logging, get_logger
 from models import DisplayMode
 from server_manager import LlamaServerManager
@@ -22,7 +23,7 @@ from capture import capture_qt_region
 from ocr_engine import OCREngine
 from translator import LLMTranslator
 from pipeline import SnipPipeline
-from ui import MiniHud, SnipOverlay, DisplayManager, DirectTranslateDropdown
+from ui import MiniHud, SnipOverlay, DisplayManager, DirectTranslateDropdown, SettingsDialog
 
 log = get_logger("app")
 
@@ -83,6 +84,7 @@ class AppSignals(QObject):
     clear = pyqtSignal()
     toggle_hud = pyqtSignal()
     reload_cfg = pyqtSignal()
+    open_settings = pyqtSignal()
     open_logs = pyqtSignal()
     open_cfg = pyqtSignal()
     quit_app = pyqtSignal()
@@ -116,7 +118,7 @@ class ScreenHelperApp:
         if self.provider == "local":
             self.server_mgr = LlamaServerManager(self.config, ROOT_DIR)
             base_url = f"http://{self.server_mgr.host}:{self.server_mgr.port}"
-            api_model = ""
+            api_model = self.server_mgr.model_path.name
             api_key = ""
             parallel_slots = self.server_mgr.parallel_slots
         else:
@@ -146,13 +148,18 @@ class ScreenHelperApp:
             provider=self.provider,
             model=api_model,
             api_key=api_key,
+            temperature=trans_cfg.get("temperature", 0.4),
+            style=trans_cfg.get("style", "natural"),
         )
 
-        log.info("Initializing DirectML OCR Engine...")
+        log.info("Scheduling lazy DirectML OCR initialization in background...")
         min_conf = ocr_cfg.get("min_box_confidence", ocr_cfg.get("min_confidence", 0.45))
+        det_path = ocr_cfg.get("block_detector_path") or str(ROOT_DIR / "model" / "bubble_detector.onnx")
         self.ocr = OCREngine(
             min_confidence=min_conf,
             min_text_len=ocr_cfg.get("min_text_len", 2),
+            lazy_init=True,
+            block_detector_path=det_path,
         )
         threading.Thread(target=self.ocr.warmup, daemon=True, name="ocr-warmup").start()
 
@@ -176,8 +183,6 @@ class ScreenHelperApp:
         self.hud = MiniHud(
             initial_mode=self.mode,
             initial_lang=self.target_lang,
-            initial_backend=self.provider,
-            backends=self._available_backends,
             initial_pos=initial_pos,
         )
         self.direct_box = DirectTranslateDropdown()
@@ -208,10 +213,10 @@ class ScreenHelperApp:
         self.hud.snip_clicked.connect(self._start_snip)
         self.hud.live_clicked.connect(self._toggle_live_snip)
         self.hud.mode_selected.connect(self._set_mode)
-        self.hud.backend_selected.connect(self._switch_backend)
         self.hud.direct_toggled.connect(self._on_direct_toggled)
-        self.hud.lang_toggled.connect(self._toggle_lang)
+        self.hud.lang_selected.connect(self._set_lang)
         self.hud.clear_clicked.connect(self._clear_all)
+        self.hud.settings_clicked.connect(self._open_settings)
         self.hud.quit_clicked.connect(self.quit)
         self.hud.moved.connect(self._sync_direct_pos)
         self.hud.move_finished.connect(self._save_hud_pos)
@@ -230,6 +235,7 @@ class ScreenHelperApp:
         self.signals.clear.connect(self._clear_all)
         self.signals.toggle_hud.connect(self._toggle_hud)
         self.signals.reload_cfg.connect(self._reload_config)
+        self.signals.open_settings.connect(self._open_settings)
         self.signals.open_logs.connect(self._open_logs_folder)
         self.signals.open_cfg.connect(self._open_config_file)
         self.signals.quit_app.connect(self.quit)
@@ -449,11 +455,13 @@ class ScreenHelperApp:
         self.pipeline.cancel_active()
         self._probe_gen += 1  # Invalidate any in-flight API probe from previous backend
         self.provider = provider
-        self.hud.set_backend(provider)
 
         if provider == "local":
             self._server_ready.clear()
             self.hud.set_status("Loading", "#F2CC60", "Starting local llama-server...")
+            if self.server_mgr is not None and force_reload:
+                self.server_mgr.stop()
+                self.server_mgr = None
             if self.server_mgr is None:
                 self.server_mgr = LlamaServerManager(self.config, ROOT_DIR)
             else:
@@ -461,9 +469,10 @@ class ScreenHelperApp:
             self.translator.switch_backend(
                 base_url=f"http://{self.server_mgr.host}:{self.server_mgr.port}",
                 provider="local",
+                model=self.server_mgr.model_path.name,
             )
             threading.Thread(target=self._boot_server, daemon=True, name="server-boot").start()
-            log.info("Switched backend -> Local (llama-server)")
+            log.info("Switched backend -> Local (%s)", self.server_mgr.model_path.name)
             if was_live and self._live_watch_rect is not None:
                 self.pipeline.start_live_session()
                 self._on_live_tick()
@@ -501,6 +510,36 @@ class ScreenHelperApp:
         if self.tray_icon:
             self.tray_icon.update_menu()
 
+    def _open_settings(self):
+        """Opens the non-coder Settings & Setup dialog and hot-applies changes."""
+        dlg = SettingsDialog(self.config, parent=self.hud)
+        dlg.settings_applied.connect(self._on_settings_applied)
+        dlg.exec()
+
+    def _on_settings_applied(self, new_cfg: dict):
+        self.config = load_config(ROOT_DIR)
+        tr_cfg = self.config.get("translation", {})
+        lv_cfg = self.config.get("live", {})
+        ov_cfg = self.config.get("overlay", {})
+
+        new_lang = tr_cfg.get("target_language", "vi")
+        new_mode = DisplayMode.from_str(ov_cfg.get("display_mode", "overlay"))
+        new_provider = (self.config.get("api", {}).get("provider") or "local").strip().lower()
+
+        # Hot-apply translation, live, and overlay settings immediately
+        self.translator.set_temperature(tr_cfg.get("temperature", 0.4))
+        self.translator.set_style(tr_cfg.get("style", "natural"))
+        self.translator.max_batch_size = max(1, int(tr_cfg.get("max_batch_size", 12)))
+        self._live_timer.setInterval(max(120, int(lv_cfg.get("poll_interval_ms", 250))))
+        self.pipeline._api_min_interval_s = float(lv_cfg.get("api_min_interval_s", 1.2))
+        self.display.overlay.apply_config(self.config)
+
+        if new_lang != self.target_lang:
+            self._set_lang(new_lang)
+        if new_mode != self.mode:
+            self._set_mode(new_mode)
+        self._switch_backend(new_provider, force_reload=True)
+
     def _reload_config(self):
         """Hot-reloads config.json and .env without restarting ScreenHelper."""
         log.info("Reloading config.json and .env...")
@@ -526,9 +565,18 @@ class ScreenHelperApp:
         self._set_mode(self.mode.next_mode())
 
     def _toggle_lang(self):
-        self._set_lang("en" if self.target_lang == "vi" else "vi")
+        langs = self.config.get("translation", {}).get("supported_languages") or ["vi", "en"]
+        langs = [normalize_lang_code(c) for c in langs if c]
+        if not langs:
+            langs = ["vi", "en"]
+        if self.target_lang in langs:
+            next_lang = langs[(langs.index(self.target_lang) + 1) % len(langs)]
+        else:
+            next_lang = langs[0]
+        self._set_lang(next_lang)
 
     def _set_lang(self, lang: str):
+        lang = normalize_lang_code(lang)
         self.target_lang = lang
         self.translator.set_target_language(lang)
         self.hud.set_language(lang)
@@ -556,15 +604,10 @@ class ScreenHelperApp:
 
     def _setup_tray(self):
         menu = Menu(
-            item("ScreenHelper", lambda: None, enabled=False),
-            Menu.SEPARATOR,
-            item("Snip to Translate (Alt+Q)", lambda *_: self.signals.snip.emit()),
-            item("Realtime Live Snip (Alt+W)", lambda *_: self.signals.live_snip.emit()),
-            item("Clear Translation (Ctrl+Alt+C)", lambda *_: self.signals.clear.emit()),
             item("Show Mini HUD", lambda *_: self.signals.toggle_hud.emit(), checked=lambda _: self.hud.isVisible()),
-            Menu.SEPARATOR,
-            item("Mode: Overlay (Location-Aware)", lambda *_: self.signals.set_mode.emit(DisplayMode.OVERLAY), checked=lambda _: self.mode == DisplayMode.OVERLAY),
-            item("Mode: Pointer Card", lambda *_: self.signals.set_mode.emit(DisplayMode.POINTER), checked=lambda _: self.mode == DisplayMode.POINTER),
+            item("Snip to Translate (Alt+Q)", lambda *_: self.signals.snip.emit()),
+            item("Live Watch (Alt+W)", lambda *_: self.signals.live_snip.emit()),
+            item("Clear (Ctrl+Alt+C)", lambda *_: self.signals.clear.emit()),
             Menu.SEPARATOR,
             item(
                 "Backend",
@@ -579,15 +622,24 @@ class ScreenHelperApp:
                     ]
                 ),
             ),
+            item(
+                "Target Language",
+                Menu(
+                    *[
+                        item(
+                            f"{name} ({code.upper()})",
+                            (lambda c: lambda *_: self.signals.set_lang.emit(c))(code),
+                            checked=(lambda c: lambda _: self.target_lang == c)(code),
+                        )
+                        for code, name, _ in LANGUAGE_LIST
+                    ]
+                ),
+            ),
             Menu.SEPARATOR,
-            item("Target: Vietnamese (VI)", lambda *_: self.signals.set_lang.emit("vi"), checked=lambda _: self.target_lang == "vi"),
-            item("Target: English (EN)", lambda *_: self.signals.set_lang.emit("en"), checked=lambda _: self.target_lang == "en"),
-            Menu.SEPARATOR,
-            item("Reload Config & .env", lambda *_: self.signals.reload_cfg.emit()),
-            item("Open config.json", lambda *_: self.signals.open_cfg.emit()),
+            item("Settings...", lambda *_: self.signals.open_settings.emit()),
             item("Open Logs Folder", lambda *_: self.signals.open_logs.emit()),
             Menu.SEPARATOR,
-            item("Exit (Ctrl+C)", lambda *_: self.signals.quit_app.emit()),
+            item("Exit", lambda *_: self.signals.quit_app.emit()),
         )
         self.tray_icon = pystray.Icon(
             "ScreenHelper", create_tray_icon_image(), "ScreenHelper", menu

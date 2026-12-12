@@ -1,11 +1,15 @@
 import copy
 import json
 import os
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any, Dict, Tuple
 
-ROOT_DIR = Path(__file__).parent.parent.resolve()
+if getattr(sys, "frozen", False):
+    ROOT_DIR = Path(sys.executable).parent.resolve()
+else:
+    ROOT_DIR = Path(__file__).parent.parent.resolve()
 
 DEFAULT_CONFIG: Dict[str, Any] = {
     "api": {
@@ -35,6 +39,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "translation": {
         "target_language": "vi",
         "supported_languages": ["vi", "en"],
+        "temperature": 0.4,
+        "style": "natural",
         "max_batch_size": 12,
         "cache_size": 2000,
     },
@@ -105,6 +111,33 @@ def load_dotenv(root_dir: Path = ROOT_DIR) -> None:
                     os.environ[key] = val
     except Exception:
         pass
+
+
+def set_env_var(key: str, value: str, root_dir: Path = ROOT_DIR) -> bool:
+    """Safely updates or appends KEY=VALUE in .env without disturbing other keys."""
+    if not key:
+        return False
+    env_path = root_dir / ".env"
+    try:
+        lines = env_path.read_text(encoding="utf-8-sig").splitlines() if env_path.exists() else []
+        new_lines = []
+        found = False
+        for line in lines:
+            stripped = line.strip()
+            if stripped and not stripped.startswith("#") and "=" in stripped:
+                k = stripped.split("=", 1)[0].strip()
+                if k == key:
+                    new_lines.append(f"{key}={value}")
+                    found = True
+                    continue
+            new_lines.append(line)
+        if not found:
+            new_lines.append(f"{key}={value}")
+        env_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+        os.environ[key] = value
+        return True
+    except Exception:
+        return False
 
 
 def load_config(root_dir: Path = ROOT_DIR) -> Dict[str, Any]:
